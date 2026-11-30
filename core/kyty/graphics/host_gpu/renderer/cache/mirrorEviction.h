@@ -211,18 +211,27 @@ struct MirrorEviction {
 	}
 
 	class Picker {
+		struct IgnoreTrace {
+			void operator()(std::span<const Candidate>, std::span<const ChunkState>) const noexcept {}
+		};
+
 	public:
-		template <typename Bound, typename Device, typename Host, typename Settle, typename ChunkOf, typename Chunks>
+		template <typename Bound, typename Device, typename Host, typename Settle, typename ChunkOf, typename Chunks,
+		          typename Trace = IgnoreTrace>
 		const std::vector<uint64_t>& Pick(uint64_t words, Bound&& bound, Device&& device, Host&& host, const UsageBitmap& used,
 		                                  uint32_t older_than, uint64_t over, uint32_t slots, uint64_t block_bytes, Settle&& settle,
-		                                  ChunkOf&& chunk_of, Chunks&& chunks) {
+		                                  ChunkOf&& chunk_of, Chunks&& chunks, Trace&& trace = {}) {
 			m_chosen.clear();
 			Collect(words, bound, device, host, used, older_than, m_candidates);
 			if (over == 0) std::erase_if(m_candidates, [](const Candidate& candidate) { return !candidate.host; });
-			if (m_candidates.empty()) return m_chosen;
+			if (m_candidates.empty()) {
+				trace({}, {});
+				return m_chosen;
+			}
 			Locate(m_candidates, settle, chunk_of);
 			m_chunks.clear();
 			chunks(m_chunks);
+			trace(m_candidates, m_chunks);
 			Reclaim(m_candidates, m_chunks, block_bytes, m_chosen);
 			if (over != 0) {
 				m_live.assign(m_chunks.size(), 0);

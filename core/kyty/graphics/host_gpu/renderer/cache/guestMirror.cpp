@@ -13,12 +13,14 @@
 #include <fmt/format.h>
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <chrono>
 #include <cinttypes>
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <new>
 #include <thread>
 
 namespace Libs::Graphics {
@@ -32,6 +34,12 @@ constexpr auto     BufferUsage = vk::BufferUsageFlagBits::eStorageBuffer | vk::B
                              vk::BufferUsageFlagBits::eVertexBuffer | vk::BufferUsageFlagBits::eIndirectBuffer;
 constexpr auto     BufferFlags = vk::BufferCreateFlagBits::eSparseBinding | vk::BufferCreateFlagBits::eSparseResidency;
 constexpr uint64_t ProbeWaitNs = 5'000'000'000;
+constexpr size_t ResidencyTraceMaxDecisions = 64;
+constexpr size_t ResidencyTraceMaxCandidates = 65'536;
+constexpr size_t ResidencyTraceMaxChunks = 4'096;
+constexpr size_t ResidencyTraceMaxBytes = 16u << 20u;
+constexpr size_t ResidencyTraceMaxBinderEvents = 2'048;
+constexpr size_t ResidencyTraceMaxBinderRanges = 512;
 
 std::atomic<VkBuffer> g_mirror_buffer {VK_NULL_HANDLE};
 PFN_vkCmdUpdateBuffer g_update_buffer = nullptr;
@@ -63,6 +71,87 @@ void VKAPI_CALL UpdateOutsideMirror(VkCommandBuffer command, VkBuffer buffer, Vk
 uint64_t Now() {
 	return static_cast<uint64_t>(
 	    std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
+}
+
+void ResidencyTraceLimit(uint64_t mirror, const char* reason) noexcept {
+	std::fprintf(stderr, "[kyty-residency] {\"type\":\"limit\",\"version\":1,\"mirror\":%" PRIu64
+	                     ",\"reason\":\"%s\"}\n", mirror, reason);
+}
+
+struct ResidencyTraceLine {
+	std::span<char> data;
+	size_t          size    = 0;
+	bool            clipped = false;
+
+	template <typename... Args>
+	void Append(fmt::format_string<Args...> pattern, Args&&... args) {
+		if (clipped || size == data.size()) {
+			clipped = true;
+			return;
+		}
+		const auto remaining = data.size() - size;
+		const auto count = fmt::format_to_n(data.data() + size, remaining, pattern, std::forward<Args>(args)...).size;
+		if (count > remaining) {
+			clipped = true;
+		} else {
+			size += count;
+		}
+	}
+};
+
+class ResidencyBinderRanges {
+	struct Range {
+		uint64_t first;
+		uint64_t count;
+	};
+
+public:
+	explicit ResidencyBinderRanges(bool enabled):
+	    m_ranges(enabled ? new (std::nothrow) Range[ResidencyTraceMaxBinderRanges] : nullptr) {}
+
+	void Add(uint64_t first, uint64_t count) {
+		if (!m_ranges || m_clipped) return;
+		if (m_size != 0) {
+			auto& last = m_ranges[m_size - 1];
+			if (last.first + last.count == first) {
+				last.count += count;
+				return;
+			}
+		}
+		if (m_size == ResidencyTraceMaxBinderRanges) {
+			m_clipped = true;
+			return;
+		}
+		m_ranges[m_size++] = {first, count};
+	}
+
+	void Append(ResidencyTraceLine& line) const {
+		if (!m_ranges || m_clipped) return;
+		line.Append(",\"runs\":[");
+		for (size_t index = 0; index < m_size; index++) {
+			const auto& [first, count] = m_ranges[index];
+			line.Append("{}[{},{}]", index == 0 ? "" : ",", first, count);
+		}
+		line.Append("]");
+	}
+
+private:
+	std::unique_ptr<Range[]> m_ranges;
+	size_t m_size = 0;
+	bool m_clipped = false;
+};
+
+template <typename... Args>
+void WriteResidencyBinderEvent(const ResidencyBinderRanges& ranges, const char* type, uint64_t mirror,
+                               uint64_t time, uint64_t blocks, fmt::format_string<Args...> fields, Args&&... args) {
+	std::array<char, 256 + ResidencyTraceMaxBinderRanges * 44> buffer;
+	ResidencyTraceLine line {buffer};
+	line.Append("[kyty-residency] {{\"type\":\"{}\",\"version\":1,\"mirror\":{},\"t_ns\":{},\"block_count\":{}",
+	            type, mirror, time, blocks);
+	line.Append(fields, std::forward<Args>(args)...);
+	ranges.Append(line);
+	line.Append("}}\n");
+	if (!line.clipped) std::fwrite(buffer.data(), 1, line.size, stderr);
 }
 
 std::string Gib(uint64_t bytes) {
@@ -499,10 +588,31 @@ void GuestMirror::Age(uint32_t frame) {
 	m_used.Fold(frame);
 }
 
-void GuestMirror::PickVictims(uint64_t over, uint32_t older_than, Runs& victims) {
+uint64_t GuestMirror::ResidencyTraceId() noexcept {
+	const char* trace = std::getenv("KYTY_MIRROR_RESIDENCY_TRACE");
+	if (trace == nullptr || std::strcmp(trace, "1") != 0) return 0;
+	static std::atomic<uint64_t> next {1};
+	return next.fetch_add(1, std::memory_order_relaxed);
+}
+
+bool GuestMirror::TakeResidencyBinderEvent() noexcept {
+	if (m_residency_trace == 0 || m_residency_trace_events > ResidencyTraceMaxBinderEvents) return false;
+	if (m_residency_trace_events++ < ResidencyTraceMaxBinderEvents) return true;
+	ResidencyTraceLimit(m_residency_trace, "binder_events");
+	return false;
+}
+
+void GuestMirror::StopResidencyTrace(const char* reason) noexcept {
+	m_residency_trace_stopped = true;
+	ResidencyTraceLimit(m_residency_trace, reason);
+}
+
+void GuestMirror::PickVictims(uint64_t over, uint32_t older_than, Runs& victims, const EvictionContext* context) {
 	victims.clear();
 	if (m_size == 0) return;
 	const auto  slots  = static_cast<uint32_t>(std::max<uint64_t>(ChunkBytes >> m_block_bits, 1));
+	std::unique_ptr<char[]> trace_buffer;
+	ResidencyTraceLine decision {};
 	const auto& chosen = m_picker.Pick(
 	    m_words, [this](uint64_t word) { return m_bound[word].load(std::memory_order_acquire); },
 	    [this](uint64_t word) { return m_device[word]; }, [this](uint64_t word) { return m_host[word].load(std::memory_order_acquire); },
@@ -520,7 +630,52 @@ void GuestMirror::PickVictims(uint64_t over, uint32_t older_than, Runs& victims)
 		    for (size_t index = 0; index < m_chunks.size(); index++) {
 			    chunks[index] = {m_chunks[index].memory ? m_chunks[index].used : 0u, m_chunks[index].local};
 		    }
+	    },
+	    [&](std::span<const MirrorEviction::Candidate> candidates, std::span<const MirrorEviction::ChunkState> chunks) {
+		    if (m_residency_trace == 0 || m_residency_trace_stopped) return;
+		    if (m_residency_trace_decisions == ResidencyTraceMaxDecisions) return StopResidencyTrace("decisions");
+		    if (candidates.size() > ResidencyTraceMaxCandidates) return StopResidencyTrace("candidates");
+		    if (chunks.size() > ResidencyTraceMaxChunks) return StopResidencyTrace("chunks");
+		    const auto maximum = 512 + 128 * candidates.size() + 32 * chunks.size();
+		    const auto capacity = std::min(maximum, ResidencyTraceMaxBytes - m_residency_trace_bytes);
+		    if (capacity == 0) return StopResidencyTrace("bytes");
+		    trace_buffer.reset(new (std::nothrow) char[capacity]);
+		    if (!trace_buffer) return StopResidencyTrace("allocation");
+		    decision.data = {trace_buffer.get(), capacity};
+		    decision.Append(
+		        "[kyty-residency] {{\"type\":\"decision\",\"version\":1,\"mirror\":{},\"decision\":{},"
+		        "\"t_ns\":{},\"over\":{},\"slots\":{},\"block_bytes\":{},",
+		        m_residency_trace, m_residency_trace_decisions + 1, Now(), over, slots, BlockSize());
+		    if (context != nullptr) {
+			    decision.Append("\"frame\":{},\"heap_usage\":{},\"heap_target\":{},",
+			                    context->frame, context->heap_usage, context->heap_target);
+		    }
+		    decision.Append("\"candidates\":[");
+		    for (size_t index = 0; index < candidates.size(); index++) {
+			    const auto& candidate = candidates[index];
+			    decision.Append("{}[{},{},{},{},{}]", index == 0 ? "" : ",", candidate.block,
+			                    candidate.chunk, candidate.age, candidate.device, candidate.host);
+		    }
+		    decision.Append("],\"chunks\":[");
+		    for (size_t index = 0; index < chunks.size(); index++) {
+			    decision.Append("{}[{},{}]", index == 0 ? "" : ",", chunks[index].live, chunks[index].local);
+		    }
+		    decision.Append("],\"chosen\":[");
 	    });
+	if (trace_buffer) {
+		for (size_t index = 0; index < chosen.size(); index++) {
+			decision.Append("{}{}", index == 0 ? "" : ",", chosen[index]);
+		}
+		decision.Append("]}}\n");
+		if (decision.clipped) {
+			StopResidencyTrace("bytes");
+		} else if (std::fwrite(decision.data.data(), 1, decision.size, stderr) == decision.size) {
+			m_residency_trace_bytes += decision.size;
+			m_residency_trace_decisions++;
+		} else {
+			m_residency_trace_stopped = true;
+		}
+	}
 	for (const auto block: chosen) {
 		const auto begin = m_base + (block << m_block_bits);
 		if (!victims.empty() && victims.back().second == begin) {
@@ -773,6 +928,7 @@ void GuestMirror::Bind(const Command& command) {
 	Enter(Stage::Allocating);
 	m_binds.clear();
 	uint64_t blocks = 0;
+	ResidencyBinderRanges ranges {m_residency_trace != 0 && m_residency_trace_events < ResidencyTraceMaxBinderEvents};
 	for (const auto& run: command.runs) {
 		auto block = run.first;
 		auto left  = run.count;
@@ -797,6 +953,7 @@ void GuestMirror::Bind(const Command& command) {
 					m_host[(block + i) / 64].fetch_or(uint64_t {1} << ((block + i) % 64), std::memory_order_release);
 				}
 			}
+			ranges.Add(block, count);
 			block += count;
 			left -= count;
 			blocks += count;
@@ -812,11 +969,15 @@ void GuestMirror::Bind(const Command& command) {
 		}
 	}
 	if (command.requested != 0) {
-		const auto waited = Now() - command.requested;
+		const auto done = Now();
+		const auto waited = done - command.requested;
 		m_requests.fetch_add(1, std::memory_order_relaxed);
 		m_request_ns.fetch_add(waited, std::memory_order_relaxed);
 		auto longest = m_request_longest_ns.load(std::memory_order_relaxed);
 		while (waited > longest && !m_request_longest_ns.compare_exchange_weak(longest, waited, std::memory_order_relaxed)) {
+		}
+		if (blocks != 0 && TakeResidencyBinderEvent()) {
+			WriteResidencyBinderEvent(ranges, "bind", m_residency_trace, done, blocks, ",\"duration_ns\":{}", waited);
 		}
 	}
 	m_blocks.fetch_add(blocks, std::memory_order_relaxed);
@@ -828,6 +989,7 @@ void GuestMirror::Bind(const Command& command) {
 void GuestMirror::Unbind(const Command& command) {
 	m_binds.clear();
 	uint64_t blocks = 0;
+	ResidencyBinderRanges ranges {m_residency_trace != 0 && m_residency_trace_events < ResidencyTraceMaxBinderEvents};
 	for (const auto& run: command.runs) {
 		for (uint64_t done = 0; done < run.count;) {
 			const auto offset = Offset(m_base + ((run.first + done) << m_block_bits));
@@ -855,19 +1017,25 @@ void GuestMirror::Unbind(const Command& command) {
 			m_host[block / 64].fetch_and(~(uint64_t {1} << (block % 64)), std::memory_order_release);
 			Free(found->second);
 			m_block_slots.erase(found);
+			ranges.Add(block, 1);
 			blocks++;
 		}
 	}
 	std::vector<bool> emptied(m_chunks.size(), false);
 	const auto        chunk_bytes = std::max<uint64_t>(ChunkBytes >> m_block_bits, 1) << m_block_bits;
 	uint64_t          freed       = 0;
+	uint64_t          host_freed  = 0;
 	for (uint32_t index = 0; index < m_chunks.size(); index++) {
 		auto& chunk = m_chunks[index];
 		if (chunk.memory && chunk.used == 0) {
 			vmaFreeMemory(chunk.allocator, chunk.allocation);
 			chunk.charge.Release();
-			if (!chunk.local) m_spilled_chunks.fetch_sub(1, std::memory_order_relaxed);
-			if (chunk.local) freed += chunk_bytes;
+			if (chunk.local) {
+				freed += chunk_bytes;
+			} else {
+				m_spilled_chunks.fetch_sub(1, std::memory_order_relaxed);
+				host_freed += chunk_bytes;
+			}
 			chunk          = {};
 			emptied[index] = true;
 			m_free_chunks.push_back(index);
@@ -882,6 +1050,10 @@ void GuestMirror::Unbind(const Command& command) {
 	Common::FrameProfile::Count(Common::FrameProfile::Counter::MirrorUnboundKib, (blocks << m_block_bits) >> 10u);
 	MemoryTelemetry::resident.fetch_sub(blocks << m_block_bits, std::memory_order_relaxed);
 	m_bound_blocks.fetch_sub(std::min(blocks, m_bound_blocks.load(std::memory_order_relaxed)), std::memory_order_relaxed);
+	if ((blocks != 0 || freed != 0 || host_freed != 0) && TakeResidencyBinderEvent()) {
+		WriteResidencyBinderEvent(ranges, "unbind", m_residency_trace, Now(), blocks,
+		                         ",\"local_freed_bytes\":{},\"host_freed_bytes\":{}", freed, host_freed);
+	}
 }
 
 void GuestMirror::Free(Slot slot) {

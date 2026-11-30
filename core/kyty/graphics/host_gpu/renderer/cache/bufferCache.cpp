@@ -3488,14 +3488,16 @@ void BufferCache::EvictOldBlocks() {
 	if (!m_graphics.CanReportMemoryUsage()) {
 		return;
 	}
+	GuestMirror::EvictionContext context {};
 	(void)m_mirror_pacer.Run(
 	    SteadyNs(),
-	    [this] {
+	    [this, &context] {
 		    const auto local = m_graphics.GetLocalMemoryUsage();
+		    context = {Frame(), local.usage, local.target};
 		    return MirrorEviction::Memory {local.usage, local.target, local.taken, m_guest_mirror->HostChunks()};
 	    },
-	    [this](uint64_t over, uint32_t older_than) -> const GuestMirror::Runs& {
-		    m_guest_mirror->PickVictims(over, older_than, m_victims);
+	    [this, &context](uint64_t over, uint32_t older_than) -> const GuestMirror::Runs& {
+		    m_guest_mirror->PickVictims(over, older_than, m_victims, &context);
 		    return m_victims;
 	    },
 	    [this](const GuestMirror::Runs& victims) -> uint64_t {

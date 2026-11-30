@@ -149,7 +149,13 @@ public:
 	void               Use(uint64_t vaddr, uint64_t size) noexcept;
 	void               NoteDevice(uint64_t vaddr, uint64_t size) noexcept;
 	void               Age(uint32_t frame);
-	void               PickVictims(uint64_t over, uint32_t older_than, Runs& victims);
+	struct EvictionContext {
+		uint64_t frame;
+		uint64_t heap_usage;
+		uint64_t heap_target;
+	};
+	void               PickVictims(uint64_t over, uint32_t older_than, Runs& victims,
+	                               const EvictionContext* context = nullptr);
 	void               Release(const Runs& runs);
 	[[nodiscard]] Wait Submit();
 	void               Flush();
@@ -202,6 +208,9 @@ private:
 	void               Execute(std::vector<vk::SparseMemoryBind>& binds, const char* what, uint64_t signal);
 	void               Enter(Stage stage) noexcept;
 	static void        WriteSnapshot(void* self, std::FILE* file) KYTY_NO_THREAD_SAFETY_ANALYSIS;
+	[[nodiscard]] static uint64_t ResidencyTraceId() noexcept;
+	[[nodiscard]] bool TakeResidencyBinderEvent() noexcept;
+	void               StopResidencyTrace(const char* reason) noexcept;
 	[[nodiscard]] Grant Allocate(uint64_t wanted);
 	void               Free(Slot slot);
 	void               Post(Command&& command);
@@ -305,6 +314,12 @@ private:
 	std::atomic<uint64_t> m_commands_done {0};
 	std::atomic<bool>     m_closed {false};
 	Stats                 m_taken;
+
+	const uint64_t m_residency_trace = ResidencyTraceId();
+	size_t         m_residency_trace_decisions = 0;
+	size_t         m_residency_trace_bytes = 0;
+	size_t         m_residency_trace_events = 0;
+	bool           m_residency_trace_stopped = false;
 
 	std::jthread m_binder;
 };

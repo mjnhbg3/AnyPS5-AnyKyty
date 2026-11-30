@@ -66,6 +66,7 @@ constexpr std::string_view Names[] = {
     "KYTY_MARK_PROGRAMS",
     "KYTY_MEMORY_BUDGET_MB",
     "KYTY_MIRROR_CHECK",
+    "KYTY_MIRROR_RESIDENCY_TRACE",
     "KYTY_NATIVE_RT",
     "KYTY_OCCLUSION_QUERIES",
     "KYTY_PERF_OVERLAY",
