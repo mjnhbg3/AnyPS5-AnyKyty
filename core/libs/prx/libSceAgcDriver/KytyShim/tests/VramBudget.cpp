@@ -244,8 +244,8 @@ using namespace Libs::Graphics;
 constexpr uint64_t MiB = 1024ull * 1024;
 constexpr uint64_t GiB          = 1024ull * 1024 * 1024;
 constexpr uint64_t GuestBytes   = 0x20000;
-constexpr uint64_t LazyCaseOffset = 192 * 1024;
-constexpr uint64_t SpillGuestBytes = LazyCaseOffset + 2 * 256 * 256 * sizeof(uint32_t);
+constexpr uint64_t LazyCaseOffset = 256 * 1024;
+constexpr uint64_t SpillGuestBytes = LazyCaseOffset + 3 * 256 * 256 * sizeof(uint32_t);
 constexpr int      CpuReadWrite = 0x03;
 
 const char* CheckDescriptorPoolRetirement(GraphicContext& graphics) {
@@ -428,7 +428,8 @@ const char* CheckSpillContent(GraphicContext& graphics, CommandScheduler& schedu
 	desc.view_info.format = desc.info.pixel_format;
 	desc.view_info.usage = vk::ImageUsageFlagBits::eStorage;
 	const auto bytes = desc.info.data.size;
-	std::vector<uint8_t> expected(2 * bytes, 0xa5);
+	std::vector<uint8_t> expected(3 * bytes, 0xa5);
+	std::fill(expected.begin() + 2 * bytes, expected.end(), 0x3c);
 	Libs::LibKernel::Memory::WriteBacking(address, expected.data(), expected.size());
 	for (size_t i = 0; i < bytes; ++i) expected[i] = static_cast<uint8_t>((i * 37) ^ (i >> 7));
 
@@ -441,7 +442,8 @@ const char* CheckSpillContent(GraphicContext& graphics, CommandScheduler& schedu
 	Buffer upload(graphics, scheduler, MemoryUsage::Upload, 0, vk::BufferUsageFlagBits::eTransferSrc, bytes);
 	std::memcpy(upload.Mapped().data(), expected.data(), bytes);
 	upload.Flush(0, bytes);
-	image.Upload(desc.info.BufferCopies(), upload.Handle(), 0, bytes);
+	const auto first_layer_copies = desc.info.BufferCopies();
+	image.Upload(first_layer_copies, upload.Handle(), 0, bytes);
 
 	VramBudgetTestAccess::SetReportedMemory(graphics, 6 * GiB, 5 * GiB);
 	desc.type = TextureCache::BindingType::Texture;
@@ -454,28 +456,61 @@ const char* CheckSpillContent(GraphicContext& graphics, CommandScheduler& schedu
 	const auto replacement = textures.FindImage(desc);
 	const auto view = textures.FindTexture(replacement, desc);
 	auto& expanded = textures.GetImage(replacement);
-	const bool placed = !CanSpill(graphics, expanded.backing) ||
-	                    (expanded.backing.spilled && !expanded.backing.charge.local);
-	std::printf("texture with %u levels, %llu bytes per layer: %s -> %s\n", levels,
-	            static_cast<unsigned long long>(bytes), source_local ? "local" : "system",
-	            expanded.backing.charge.local ? "local" : "system");
+	const bool spilled_to_system = expanded.backing.spilled && !expanded.backing.charge.local;
+	const bool placed = !CanSpill(graphics, expanded.backing) || spilled_to_system;
+	const bool expanded_local = expanded.backing.charge.local;
 	Buffer download(graphics, scheduler, MemoryUsage::Download, 0, vk::BufferUsageFlagBits::eTransferDst, expected.size());
-	expanded.Download(desc.info.BufferCopies(), download.Handle(), 0, expected.size());
-	textures.ProcessDownloadImages();
-	const auto tick = scheduler.CurrentTick();
-	scheduler.Wait(tick);
-	scheduler.WaitPriorityOperations(tick);
-	download.Invalidate(0, expected.size());
+	const auto matches_gpu_texels = [&](Image& current, size_t size) {
+		current.Download(desc.info.BufferCopies(), download.Handle(), 0, size);
+		textures.ProcessDownloadImages();
+		const auto tick = scheduler.CurrentTick();
+		scheduler.Wait(tick);
+		scheduler.WaitPriorityOperations(tick);
+		download.Invalidate(0, size);
+		return std::memcmp(download.Mapped().data(), expected.data(), size) == 0;
+	};
+	const bool expanded_matches = matches_gpu_texels(expanded, 2 * bytes);
 	if (source == replacement || !view || !placed || VramBudgetTestAccess::IsImageRegistered(textures, source)) {
 		return "cache did not replace the image with the requested backing";
 	}
-	if (std::memcmp(download.Mapped().data(), expected.data(), expected.size()) != 0) {
+	if (!expanded_matches) {
 		return "replacement image lost texels or changed the added layer";
 	}
+
 	textures.FlushLazyReadback(address, bytes);
-	std::vector<uint8_t> guest(expected.size());
-	if (!Libs::LibKernel::Memory::TryReadBacking(address, guest.data(), guest.size()) || guest != expected) {
+	std::vector<uint8_t> guest(2 * bytes);
+	if (!Libs::LibKernel::Memory::TryReadBacking(address, guest.data(), guest.size()) ||
+	    std::memcmp(guest.data(), expected.data(), guest.size()) != 0) {
 		return "replacement lost guest readback of GPU-written texels";
+	}
+
+	for (size_t i = 0; i < bytes; ++i) expected[i] ^= 0xff;
+	std::memcpy(upload.Mapped().data(), expected.data(), bytes);
+	upload.Flush(0, bytes);
+	expanded.Upload(first_layer_copies, upload.Handle(), 0, bytes);
+	textures.MarkGpuWritten(replacement);
+
+	VramBudgetTestAccess::SetReportedMemory(graphics, 6 * GiB, 0);
+	desc.info.data.size = 0;
+	desc.info.resources.layers = 3;
+	desc.info.UpdateSize();
+	desc.view_info.layer_count = 3;
+	const auto recovered = textures.FindImage(desc);
+	const auto recovered_view = textures.FindTexture(recovered, desc);
+	auto& recovered_image = textures.GetImage(recovered);
+	const bool recovered_local = recovered_image.backing.charge.local;
+	std::printf("texture with %u levels, %llu bytes per layer: %s -> %s -> %s\n", levels,
+	            static_cast<unsigned long long>(bytes), source_local ? "local" : "system",
+	            expanded_local ? "local" : "system", recovered_local ? "local" : "system");
+	const bool recovered_matches = matches_gpu_texels(recovered_image, expected.size());
+	if (recovered == replacement || !recovered_view || VramBudgetTestAccess::IsImageRegistered(textures, replacement)) {
+		return "cache did not replace the image after the budget recovered";
+	}
+	if (spilled_to_system && source_local && !recovered_local) {
+		return "replacement remained in system memory after the budget recovered";
+	}
+	if (!recovered_matches) {
+		return "recovered image lost texels or changed the added layer";
 	}
 	return nullptr;
 }
