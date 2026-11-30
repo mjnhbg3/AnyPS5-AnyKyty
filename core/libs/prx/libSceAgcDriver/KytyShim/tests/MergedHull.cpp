@@ -1060,12 +1060,7 @@ int DrawMergedHull() {
 	const auto name = std::string(properties2.properties.deviceName.data()) + " (" +
 	                  driver.driverName.data() + ", " + driver.driverInfo.data() + ")";
 	std::fprintf(stderr, "kyty_shim_merged_hull_draw: selected Vulkan device %s\n", name.c_str());
-	if (KnownMergedHullFailure(driver.driverID, properties11.subgroupSize)) {
-		std::printf("kyty_shim_merged_hull_draw: skipped, merged hull is unsupported on the AMD "
-		            "proprietary driver with a 64-lane host subgroup\n");
-		instance.destroy();
-		return 77;
-	}
+	const bool unsupported_merged = KnownMergedHullFailure(driver.driverID, properties11.subgroupSize);
 
 	const float               priority = 1.0f;
 	vk::DeviceQueueCreateInfo queue_info;
@@ -1274,19 +1269,21 @@ int DrawMergedHull() {
 	device.destroyCommandPool(pool);
 	return covered;
 	};
-	const auto merged_pixels = draw(merged_stages, PatchIndices, 3u, "merged");
+	const auto merged_pixels = unsupported_merged ? 0u : draw(merged_stages, PatchIndices, 3u, "merged");
 	const auto split_pixels  = draw(split_stages, PatchIndices, 3u, "split");
-	draw(explicit_stages, WaveLocalPatchIndices, 4u, "four-point explicit handoff");
-	std::array<uint8_t, PixelBytes> reference;
-	std::memcpy(reference.data(), bytes, reference.size());
-	draw(implicit_stages, WaveLocalPatchIndices, 4u, "four-point implicit handoff");
-	Require(std::memcmp(reference.data(), bytes, reference.size()) == 0,
-	        "a wave-local implicit handoff changed the draw's pixels");
-	draw(quad_reference_stages, PatchIndices, 3u, "direct own-predicate factor");
-	std::memcpy(reference.data(), bytes, reference.size());
-	draw(quad_guarded_stages, PatchIndices, 3u, "guarded whole-quad factor");
-	Require(std::memcmp(reference.data(), bytes, reference.size()) == 0,
-	        "guarded whole-quad factor lowering changed the draw's pixels");
+	if (!unsupported_merged) {
+		draw(explicit_stages, WaveLocalPatchIndices, 4u, "four-point explicit handoff");
+		std::array<uint8_t, PixelBytes> reference;
+		std::memcpy(reference.data(), bytes, reference.size());
+		draw(implicit_stages, WaveLocalPatchIndices, 4u, "four-point implicit handoff");
+		Require(std::memcmp(reference.data(), bytes, reference.size()) == 0,
+		        "a wave-local implicit handoff changed the draw's pixels");
+		draw(quad_reference_stages, PatchIndices, 3u, "direct own-predicate factor");
+		std::memcpy(reference.data(), bytes, reference.size());
+		draw(quad_guarded_stages, PatchIndices, 3u, "guarded whole-quad factor");
+		Require(std::memcmp(reference.data(), bytes, reference.size()) == 0,
+		        "guarded whole-quad factor lowering changed the draw's pixels");
+	}
 	device.destroyBuffer(buffer);
 	device.freeMemory(buffer_memory);
 	device.destroyImageView(view);
@@ -1294,6 +1291,12 @@ int DrawMergedHull() {
 	device.freeMemory(image_memory);
 	device.destroy();
 	instance.destroy();
+	if (unsupported_merged) {
+		std::printf("kyty_shim_merged_hull_draw: skipped, merged hull is unsupported on the AMD "
+		            "proprietary driver with a 64-lane host subgroup; split hull covered %u of 4096 pixels on %s\n",
+		            split_pixels, name.c_str());
+		return 77;
+	}
 	std::printf("kyty_shim_merged_hull_draw: ok, merged %u and split %u of 4096 pixels on %s\n",
 	            merged_pixels, split_pixels, name.c_str());
 	return 0;
