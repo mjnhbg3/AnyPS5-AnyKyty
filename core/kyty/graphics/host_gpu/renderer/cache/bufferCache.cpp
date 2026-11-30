@@ -2096,15 +2096,32 @@ vk::Buffer BufferCache::UploadCopies(std::vector<vk::BufferCopy>& copies, uint64
 		for (auto& copy: copies) {
 			const auto  address = buffer.GuestAddress(copy.dstOffset);
 			const void* backing =
-			    in_ring ? LibKernel::Memory::FindBackingPointer(address, copy.size) : nullptr;
-			if (backing != nullptr) {
-				host_copies->Copy(mapped + copy.srcOffset, backing, copy.size);
+			    in_ring || m_windows_transient_uploads ? LibKernel::Memory::FindBackingPointer(address, copy.size) : nullptr;
+			auto* const destination = mapped + copy.srcOffset;
+#if defined(_WIN32) && !defined(ANYPS5_KYTY_DLL)
+			void* alias = m_windows_transient_uploads ? LibKernel::Memory::AcquireWindowsSparseDirectUploadAlias(backing, copy.size) : nullptr;
+#endif
+			if (in_ring && backing != nullptr) {
+#if defined(_WIN32) && !defined(ANYPS5_KYTY_DLL)
+				host_copies->Copy(destination, alias != nullptr ? alias : backing, copy.size);
+				if (alias != nullptr) {
+					host_copies->Call([](void* view, uint64_t, uint64_t) { LibKernel::Memory::ReleaseWindowsSparseDirectUploadAlias(view); }, alias, 0, 0);
+				}
+#else
+				host_copies->Copy(destination, backing, copy.size);
+#endif
 			} else {
 				if (m_protect_jobs != 0 && host_copies != nullptr) {
 					host_copies->WaitFor(m_protect_jobs);
 					m_protect_jobs = 0;
 				}
-				if (!LibKernel::Memory::CopySparseMemory(address, mapped + copy.srcOffset, copy.size)) {
+#if defined(_WIN32) && !defined(ANYPS5_KYTY_DLL)
+				if (alias != nullptr) {
+					std::memcpy(destination, alias, copy.size);
+					LibKernel::Memory::ReleaseWindowsSparseDirectUploadAlias(alias);
+				} else
+#endif
+				if (!LibKernel::Memory::CopySparseMemory(address, destination, copy.size)) {
 					EXIT("BufferCache: failed to read sparse guest buffer memory\n");
 				}
 			}
@@ -3949,13 +3966,19 @@ void BufferCache::SynchronizeBuffersInRanges(const RangeSet& ranges, bool all) {
 	const auto sync    = ++m_device_syncs;
 	m_device_sync_pass = sync;
 	(void)m_memory_tracker.TakeKeptPages();
+	const bool previous_transient_uploads = m_windows_transient_uploads;
+#if defined(_WIN32) && !defined(ANYPS5_KYTY_DLL)
+	m_windows_transient_uploads = LibKernel::Memory::WindowsSparseDirectTransientUploadsEnabled();
+#endif
 	struct EndPass {
 		BufferCache& cache;
+		bool transient_uploads;
 		~EndPass() {
 			cache.m_device_sync_pass = 0;
 			cache.m_kept_pages       = cache.m_memory_tracker.TakeKeptPages();
+			cache.m_windows_transient_uploads = transient_uploads;
 		}
-	} end_pass {*this};
+	} end_pass {*this, previous_transient_uploads};
 	m_sync_regions.clear();
 	for (size_t word = 0; word < m_buffer_region_bits.size(); word++) {
 		const auto forced = m_forced_region_bits[word];

@@ -1093,6 +1093,7 @@ static std::string_view WindowsSparseDirectMode() noexcept {
 		const auto* value = std::getenv("ANYPS5_WINDOWS_SPARSE_DIRECT_SHADOW");
 		if (value != nullptr && std::string_view(value) == "1") return std::string_view("1");
 		if (value != nullptr && std::string_view(value) == "observe") return std::string_view("observe");
+		if (value != nullptr && std::string_view(value) == "transient") return std::string_view("transient");
 		return std::string_view {};
 	}();
 	return mode;
@@ -1103,7 +1104,28 @@ bool WindowsSparseDirectShadowEnabled() noexcept {
 }
 
 bool WindowsSparseDirectImportsEnabled() noexcept {
-	return WindowsSparseDirectMode() == "1";
+	return WindowsSparseDirectMode() == "1" || WindowsSparseDirectTransientUploadsEnabled();
+}
+
+bool WindowsSparseDirectTransientUploadsEnabled() noexcept {
+	return WindowsSparseDirectMode() == "transient";
+}
+
+void* AcquireWindowsSparseDirectUploadAlias(const void* host, uint64_t bytes) {
+	if (host == nullptr || bytes < 64 * 1024 || (bytes & HostPageMask) != 0) return nullptr;
+	void* file = nullptr;
+	uint64_t offset = 0;
+	uint64_t owner = 0;
+	const auto* start = static_cast<const uint8_t*>(host);
+	if (!ResolveWindowsSparseDirectBacking_nid_no_patch(start, bytes, &offset, &file, &owner)) return nullptr;
+	CloseHandle(file);
+	void* alias = nullptr;
+	if (!AcquireWindowsSparseDirectBackingAlias_nid_no_patch(start, bytes, offset, owner, HostPageSize, &alias)) return nullptr;
+	return alias;
+}
+
+void ReleaseWindowsSparseDirectUploadAlias(void* alias) noexcept {
+	(void)ReleaseWindowsSparseDirectBackingAlias_nid_no_patch(alias);
 }
 
 bool QueryWindowsSparseDirectShadow(const uint8_t* host, uint64_t size, uint64_t join, WindowsSparseDirectShadow& shadow,

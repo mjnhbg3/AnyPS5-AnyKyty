@@ -1,14 +1,15 @@
 #include "TestVulkanDevice.h"
 #include "common/alignment.h"
 #include "common/emulatorConfig.h"
-#include "common/hostStats.h"
 #include "common/threads.h"
 #include "gpu_tiler_shaders/buffer_scatter_spv.h"
 #include "graphics/guest_gpu/command_processor/commandProcessor.h"
+#include "graphics/guest_gpu/graphicsRun.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/cache/bufferCache.h"
 #include "graphics/host_gpu/renderer/cache/guestHostView.h"
 #include "graphics/host_gpu/renderer/cache/guestMirror.h"
+#include "graphics/host_gpu/renderer/hostCopyQueue.h"
 #include "graphics/host_gpu/vulkanCommon.h"
 #include "graphics/shader/recompiler/ShaderRecompiler.h"
 #include "graphics/shader/recompiler/ir/passes/ResourceMaterialization.h"
@@ -1462,34 +1463,55 @@ const char* CheckWindowsSparseDirectImport(GraphicContext& graphics, bool segmen
 	return failure;
 }
 
-bool ReadWindowsSparseMemorySample(const char* stage, const GuestHostView& view) {
-	const auto process = Common::ReadProcessMemory();
+bool ReadWindowsSparseMemorySample(const char* stage, const GuestHostView& view, const GuestMirror& mirror) {
+	PROCESS_MEMORY_COUNTERS_EX process {};
 	PERFORMANCE_INFORMATION system {};
-	if (!process.rss || !process.private_bytes || !GetPerformanceInfo(&system, sizeof(system))) return false;
+	if (!K32GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&process), sizeof(process)) ||
+	    !GetPerformanceInfo(&system, sizeof(system))) return false;
 	const auto totals = view.Totals();
 	const auto as_number = [](uint64_t number) { return static_cast<unsigned long long>(number); };
-	std::printf("windows_sparse_import stage=%s working_set=%llu private_bytes=%llu system_commit=%llu imported_bytes=%llu imports=%llu pending_bytes=%llu\n",
-	            stage, as_number(*process.rss), as_number(*process.private_bytes), as_number(uint64_t {system.CommitTotal} * system.PageSize),
-	            as_number(totals.bytes), as_number(totals.imports), as_number(totals.pending));
+	std::printf("windows_sparse_import stage=%s working_set=%llu private_bytes=%llu system_commit=%llu imported_bytes=%llu imports=%llu pending_bytes=%llu peak_working_set=%llu mirror_bound_bytes=%llu mirror_host_chunks=%llu physical_available=%llu\n",
+	            stage, as_number(process.WorkingSetSize), as_number(process.PrivateUsage),
+	            as_number(uint64_t {system.CommitTotal} * system.PageSize), as_number(totals.bytes), as_number(totals.imports),
+	            as_number(totals.pending), as_number(process.PeakWorkingSetSize), as_number(mirror.BoundBytes()), as_number(mirror.HostChunks()),
+		as_number(uint64_t {system.PhysicalAvailable} * system.PageSize));
 	return true;
 }
 
-const char* RunWindowsSparseDirectBenchmark(GraphicContext& graphics, bool segmented) {
+bool CountWindowsSparseResidentPages(const uint8_t* address, uint64_t bytes, uint64_t page, uint64_t& resident) {
+	std::array<PSAPI_WORKING_SET_EX_INFORMATION, 1024> entries;
+	resident = 0;
+	for (uint64_t offset = 0; offset < bytes;) {
+		const auto count = std::min<uint64_t>(entries.size(), (bytes - offset + page - 1) / page);
+		for (uint64_t i = 0; i < count; ++i) {
+			entries[i] = {.VirtualAddress = const_cast<uint8_t*>(address + offset + i * page)};
+		}
+		if (!K32QueryWorkingSetEx(GetCurrentProcess(), entries.data(), static_cast<DWORD>(count * sizeof(entries[0])))) return false;
+		for (uint64_t i = 0; i < count; ++i) resident += entries[i].VirtualAttributes.Valid != 0;
+		offset += count * page;
+	}
+	return true;
+}
+
+const char* RunWindowsSparseDirectBenchmarkOnThread(GraphicContext& graphics, RenderContext& renderer, std::string_view mode,
+						   bool post_unknown, bool queued) {
+	const bool segmented = mode != "observe";
 	using namespace Libs::LibKernel::Memory;
 	constexpr uint64_t Bytes = 256 * WindowsSparseMiB;
 	constexpr uint64_t Runs = 32;
 	constexpr uint64_t RunBytes = 256 * 1024;
 	constexpr uint64_t Piece = GuestHostView::PieceBytes;
 	constexpr uint64_t Address = WindowsSparseAddress;
-	RenderContext renderer(graphics);
 	CommandProcessor producer(renderer, 0);
 	producer.Reset();
 	auto& scheduler = renderer.GetCommandScheduler();
 	scheduler.Begin(producer.GetCtx(), producer.GetUcfg(), producer.GetShCtx());
-	const auto* view = renderer.GetBufferCache().GetGuestHostView();
-	if (view == nullptr || !view->Enabled()) return "the Windows benchmark requires host imports";
+	auto& cache = renderer.GetBufferCache();
+	const auto* view = cache.GetGuestHostView();
+	auto* mirror = cache.GetGuestMirror();
+	if (view == nullptr || !view->Enabled() || mirror == nullptr) return "the Windows benchmark requires host imports and a mirror";
 	AddressReader reader(graphics, scheduler, sizeof(uint64_t));
-	if (!ReadWindowsSparseMemorySample("ready", *view)) return "could not measure baseline Windows memory";
+	if (!ReadWindowsSparseMemorySample("ready", *view, *mirror)) return "could not measure baseline Windows memory";
 	const auto limit = static_cast<int64_t>(sceKernelGetDirectMemorySize());
 	int64_t physical = 0;
 	if (sceKernelAllocateDirectMemory(limit - 2 * Bytes, limit, Bytes, 0x10000, 0, &physical) != 0) return "could not allocate the Windows benchmark span";
@@ -1506,19 +1528,105 @@ const char* RunWindowsSparseDirectBenchmark(GraphicContext& graphics, bool segme
 		WindowsSparseDirectShadow shadow {};
 		if (host == nullptr || !QueryWindowsSparseDirectShadow(host, Bytes, GuestHostView::JoinBytes, shadow) ||
 		    shadow.candidate_runs != Runs || shadow.candidate_bytes != Runs * RunBytes) return "the Windows benchmark span has unexpected file extents";
-		if (!ReadWindowsSparseMemorySample("mapped", *view)) return "could not measure mapped Windows memory";
+		if (!ReadWindowsSparseMemorySample("mapped", *view, *mirror)) return "could not measure mapped Windows memory";
 		if (!renderer.MapMemory(Address, Bytes)) return "could not admit the Windows benchmark span";
 		mapped = true;
 		renderer.PrepareBda(false, false);
 		Finish(scheduler);
-		if (!ReadWindowsSparseMemorySample("imported", *view)) return "could not measure imported Windows memory";
+		if (!ReadWindowsSparseMemorySample("imported", *view, *mirror)) return "could not measure imported Windows memory";
 		const auto expected_bytes = segmented ? Piece : Bytes;
 		if (view->Totals().bytes != expected_bytes || view->Totals().pending != Bytes - expected_bytes) return "the Windows benchmark span has unexpected import coverage";
 		for (uint64_t i = 0; i < Runs; ++i) {
 			const uint64_t expected = (i + 1) * UINT64_C(0x0101010101010101);
 			if (!ReadWindowsSparseWord(reader, scheduler, view->Lookup(Address + offset(i)), expected)) return "GPU readback differs in the Windows benchmark span";
 		}
-		if (!ReadWindowsSparseMemorySample("readback", *view)) return "could not measure Windows memory after readback";
+		if (!ReadWindowsSparseMemorySample("readback", *view, *mirror)) return "could not measure Windows memory after readback";
+		if (!post_unknown) return nullptr;
+		const auto staging = cache.GetUtilityBuffer(MemoryUsage::Upload).Mapped();
+		SYSTEM_INFO info {};
+		GetSystemInfo(&info);
+		const auto* secondary = host + Piece;
+		const auto residency = [&](const char* stage) {
+			uint64_t secondary_pages = 0;
+			uint64_t staging_pages = 0;
+			if (!CountWindowsSparseResidentPages(secondary, Bytes - Piece, info.dwPageSize, secondary_pages) ||
+			    !CountWindowsSparseResidentPages(staging.data(), staging.size(), info.dwPageSize, staging_pages)) return false;
+			std::printf("windows_sparse_residency stage=%s page_bytes=%lu secondary_valid_pages=%llu staging_valid_pages=%llu staging_bytes=%llu\n",
+			            stage, static_cast<unsigned long>(info.dwPageSize), static_cast<unsigned long long>(secondary_pages),
+			            static_cast<unsigned long long>(staging_pages), static_cast<unsigned long long>(staging.size()));
+			return true;
+		};
+		constexpr uint64_t LateFirst = 2 * Piece + GuestHostView::PageSize;
+		constexpr uint64_t LateSecond = LateFirst + 11 * WindowsSparseMiB;
+		constexpr uint64_t FirstValue = 0xd47f2e3cb83f04a9;
+		constexpr uint64_t SecondValue = 0x84c512d7095bb263;
+		*reinterpret_cast<uint64_t*>(Address + LateFirst) = FirstValue;
+		*reinterpret_cast<uint64_t*>(Address + LateSecond) = SecondValue;
+		if (!ReadWindowsSparseMemorySample("before_unknown", *view, *mirror) || !residency("before_unknown")) {
+			return "could not measure Windows memory before unknown reach";
+		}
+		auto* copies = scheduler.HostCopies();
+		const auto jobs_before = queued ? copies->Published() : 0;
+		renderer.PrepareBda(false, true);
+		if (!ReadWindowsSparseMemorySample("cpu_prepared", *view, *mirror)) return "could not measure CPU-prepared Windows memory";
+		if (!queued) {
+			mirror->Flush();
+			mirror->WaitIdle();
+			if (!ReadWindowsSparseMemorySample("mirror_bound", *view, *mirror)) return "could not measure Windows memory after mirror binding";
+		}
+		Finish(scheduler);
+		mirror->WaitIdle();
+		if (queued) {
+			const auto published = copies->Published();
+			const auto completed = copies->Completed();
+			if (published <= jobs_before || completed < published) return "the Windows GPU worker did not complete queued host copies";
+			std::printf("windows_sparse_pipeline gpu_thread=1 queued_jobs=%llu completed_jobs=%llu\n",
+			            static_cast<unsigned long long>(published - jobs_before), static_cast<unsigned long long>(completed - jobs_before));
+		}
+		if (!ReadWindowsSparseMemorySample("unknown_synced", *view, *mirror)) return "could not measure Windows memory after unknown reach";
+		const auto after = view->Totals();
+		if (after.pending != 0 || after.bytes != expected_bytes || (segmented && mirror->BoundBytes() < Bytes - Piece)) {
+			return "the Windows benchmark did not provision the deferred range at unknown reach";
+		}
+		const std::array<std::pair<uint64_t, uint64_t>, 4> fallback_words {
+		    std::pair {LateFirst, FirstValue}, std::pair {LateSecond, SecondValue},
+		    std::pair {Piece + GuestHostView::PageSize, uint64_t {0}}, std::pair {Bytes - sizeof(uint64_t), uint64_t {0}}};
+		const auto verify_fallback = [&]() -> const char* {
+			for (const auto& [at, expected]: fallback_words) {
+				const auto guest = Address + at;
+				const auto imported = view->Lookup(guest);
+				if ((imported == 0) != segmented || (segmented && !mirror->Ready(guest, sizeof(uint64_t)))) {
+					return "the Windows benchmark resolved a deferred word through the wrong range";
+				}
+				const auto device = segmented ? mirror->DeviceAddress() + mirror->Offset(guest) : imported;
+				if (!ReadWindowsSparseWord(reader, scheduler, device, expected)) return "GPU fallback readback differs after unknown Windows reach";
+			}
+			if (!ReadWindowsSparseWord(reader, scheduler, view->Lookup(Address), UINT64_C(0x0101010101010101))) {
+				return "the original Windows import changed after unknown reach";
+			}
+			return nullptr;
+		};
+		if (const auto* failure = verify_fallback()) return failure;
+		if (!ReadWindowsSparseMemorySample("unknown_readback", *view, *mirror)) return "could not measure Windows memory after fallback readback";
+		std::this_thread::sleep_for(std::chrono::milliseconds(250));
+		if (!ReadWindowsSparseMemorySample("unknown_settled", *view, *mirror) || !residency("unknown_settled")) {
+			return "could not measure settled Windows fallback memory";
+		}
+		if (mode != "1") return nullptr;
+		const auto trim = VirtualUnlock(const_cast<uint8_t*>(secondary), Bytes - Piece) ? ERROR_SUCCESS : GetLastError();
+		std::printf("windows_sparse_secondary_trim status=%lu\n", static_cast<unsigned long>(trim));
+		if (trim != ERROR_SUCCESS && trim != ERROR_NOT_LOCKED) return "could not trim the Windows fallback secondary view";
+		if (!ReadWindowsSparseMemorySample("secondary_trimmed", *view, *mirror) || !residency("secondary_trimmed")) {
+			return "could not measure the trimmed Windows secondary view";
+		}
+		if (const auto* failure = verify_fallback()) return failure;
+		if (!ReadWindowsSparseMemorySample("secondary_trimmed_readback", *view, *mirror)) return "could not measure Windows memory after trim readback";
+		const auto* secondary_word = reinterpret_cast<const volatile uint64_t*>(host + LateFirst);
+		if (*secondary_word != FirstValue) return "a CPU read through the trimmed Windows secondary view lost its original value";
+		constexpr uint64_t AliasValue = 0x1623bcaa2a38d5ef;
+		*reinterpret_cast<volatile uint64_t*>(Address + LateFirst) = AliasValue;
+		if (*secondary_word != AliasValue) return "a new CPU write did not reach the trimmed Windows secondary view";
+		std::printf("windows_sparse_secondary_alias_cpu verified=1\n");
 		return nullptr;
 	};
 	const auto* failure = verify();
@@ -1530,6 +1638,24 @@ const char* RunWindowsSparseDirectBenchmark(GraphicContext& graphics, bool segme
 	const int unmapped = sceKernelMunmap(Address, Bytes);
 	const int released = sceKernelReleaseDirectMemory(physical, Bytes);
 	if (failure == nullptr && (unmapped != 0 || released != 0)) return "could not release the Windows benchmark span";
+	return failure;
+}
+
+const char* RunWindowsSparseDirectBenchmark(GraphicContext& graphics, std::string_view mode, bool post_unknown, bool queued) {
+	RenderContext renderer(graphics);
+	if (!queued) return RunWindowsSparseDirectBenchmarkOnThread(graphics, renderer, mode, post_unknown, false);
+	if (mode != "transient") return "the Windows queued benchmark requires transient sparse direct mode";
+	renderer.InitializeGpu(nullptr);
+	const char* failure = nullptr;
+	renderer.GetGpu().SendCommandSync([&] {
+		if (!GuestGpu::IsGpuThread() || renderer.GetCommandScheduler().HostCopies() == nullptr ||
+		    !renderer.GetBufferCache().GetUtilityBuffer(MemoryUsage::Upload).IsCoherent()) {
+			failure = "the Windows queued benchmark requires a GPU worker and coherent deferred host copies";
+			return;
+		}
+		failure = RunWindowsSparseDirectBenchmarkOnThread(graphics, renderer, mode, true, true);
+	});
+	renderer.ShutdownGpu();
 	return failure;
 }
 #endif
@@ -1713,11 +1839,12 @@ extern "C" int RunKytyMirrorWindowsTest() {
 #ifdef _WIN32
 	const auto* mode_value = std::getenv("ANYPS5_WINDOWS_SPARSE_DIRECT_SHADOW");
 	const std::string_view mode = mode_value == nullptr ? "" : mode_value;
-	const bool segmented = mode == "1";
-	const auto* benchmark = std::getenv("ANYPS5_TEST_WINDOWS_SPARSE_DIRECT_BENCHMARK");
-	if (benchmark != nullptr && std::strcmp(benchmark, "1") == 0) {
-		const auto* failure = segmented || mode == "observe" ? RunWindowsSparseDirectBenchmark(graphics, segmented) :
-		                      "the Windows benchmark requires observe or 1 sparse direct mode";
+	const bool segmented = mode == "1" || mode == "transient";
+	const auto* benchmark_value = std::getenv("ANYPS5_TEST_WINDOWS_SPARSE_DIRECT_BENCHMARK");
+	const std::string_view benchmark = benchmark_value == nullptr ? "" : benchmark_value;
+	if (benchmark == "1" || benchmark == "post-unknown" || benchmark == "post-unknown-pipeline") {
+		const auto* failure = segmented || mode == "observe" ? RunWindowsSparseDirectBenchmark(graphics, mode, benchmark != "1", benchmark == "post-unknown-pipeline") :
+		                      "the Windows benchmark requires observe, 1, or transient sparse direct mode";
 		if (failure != nullptr) {
 			std::fprintf(stderr, "%s: FAILED: %s\n", Name, failure);
 			return 1;

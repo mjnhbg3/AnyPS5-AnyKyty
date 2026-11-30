@@ -151,6 +151,9 @@ struct WindowsSparseDirectShadow {
 };
 [[nodiscard]] bool WindowsSparseDirectShadowEnabled() noexcept;
 [[nodiscard]] bool WindowsSparseDirectImportsEnabled() noexcept;
+[[nodiscard]] bool WindowsSparseDirectTransientUploadsEnabled() noexcept;
+[[nodiscard]] void* AcquireWindowsSparseDirectUploadAlias(const void* host, uint64_t bytes);
+void ReleaseWindowsSparseDirectUploadAlias(void* alias) noexcept;
 [[nodiscard]] bool QueryWindowsSparseDirectShadow(const uint8_t* host, uint64_t size, uint64_t join,
                                                   WindowsSparseDirectShadow& shadow,
                                                   std::vector<std::pair<uint64_t, uint64_t>>* runs = nullptr);

@@ -653,6 +653,7 @@ private:
 	uint32_t m_device_sync_pass = 0;
 	uint32_t m_device_full_pass = 0;
 	bool     m_kept_pages       = false;
+	bool     m_windows_transient_uploads = false;
 };
 
 }
