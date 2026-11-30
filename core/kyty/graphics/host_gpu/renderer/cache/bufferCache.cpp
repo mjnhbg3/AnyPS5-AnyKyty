@@ -248,6 +248,30 @@ void BufferCache::AccumulateReadbackCopies(ReadbackCopyBytes& bytes, uint64_t ad
 	}
 }
 
+void BufferCache::RecordReadbackTraceState(ReadbackTrace& trace, uint64_t address, uint64_t size) {
+	if (size == 0 || size > UINT64_MAX - address) return;
+	const auto first = Common::AlignDown(address, TRACKER_PAGE_SIZE);
+	const auto end = Common::AlignUp(address + size, TRACKER_PAGE_SIZE);
+	const auto& [shader, immediate] = *m_trace_writers;
+	trace.request_dirty = m_gpu_modified_ranges.Intersects(address, size);
+	m_gpu_modified_ranges.ForEachInRange(first, end - first, [&](uint64_t begin, uint64_t stop) {
+		trace.dirty += stop - begin;
+		const auto latest = m_write_ticks.Latest(begin, stop);
+		if (latest == UINT64_MAX) trace.unknown_tick = true;
+		else trace.writer_tick = std::max(trace.writer_tick, latest);
+		shader.ForEachInRange(begin, stop - begin, [&](uint64_t a, uint64_t b) { trace.shader += b - a; });
+		immediate.ForEachInRange(begin, stop - begin, [&](uint64_t a, uint64_t b) { trace.immediate += b - a; });
+	});
+	trace.pending = std::ranges::any_of(m_pending_writes, [&](const auto& write) {
+		return write.first < end && first < write.first + write.second;
+	});
+	trace.device_tick = m_device_address_tick;
+	trace.device_pending = m_device_address_pending;
+	trace.submitted = m_scheduler.SubmittedTick();
+	trace.imported = m_host_view->Lookup(address) != 0;
+	trace.resident = IsResident(address);
+}
+
 void BufferCache::CollectDownloadCopies(uint64_t vaddr, uint64_t size, std::vector<vk::BufferCopy>& copies,
                                         uint64_t& total_size) {
 	const auto& buffer = *m_storage;
@@ -288,6 +312,11 @@ bool BufferCache::DownloadMemory(uint64_t vaddr, uint64_t size, ReadbackTrace* t
 
 	if constexpr (!async) {
 		if (DownloadOnReadbackQueue(copies, total_size)) {
+			if (trace) {
+				AccumulateReadbackCopies(trace->copy_bytes, trace->address, trace->size,
+				                         trace->decoded_load_bytes, copies, false);
+				trace->path = "gpu_copy_queue";
+			}
 			return true;
 		}
 	}
@@ -314,6 +343,7 @@ bool BufferCache::DownloadMemory(uint64_t vaddr, uint64_t size, ReadbackTrace* t
 	if (trace) {
 		AccumulateReadbackCopies(trace->copy_bytes, trace->address, trace->size,
 		                         trace->decoded_load_bytes, copies, false);
+		if constexpr (!async) trace->path = "gpu_main_queue";
 	}
 
 	auto after          = before;
@@ -627,11 +657,21 @@ void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write, bool 
 		ReadMemoryAsync(vaddr, size, is_write, guest_fault);
 		return;
 	}
-	m_scheduler.Context().GetGpu().SendUrgentCommandSync([this, vaddr, size, is_write, guest_fault] {
+	auto trace = m_trace_writers ? std::make_unique<ReadbackTrace>(vaddr, size, false, guest_fault, is_write) : nullptr;
+	if (trace) {
+		trace->thread = "gpu";
+		trace->path = "gpu_clean";
+		trace->decoded_load_bytes = guest_fault && size == 1 && !is_write ? g_readback_replay.load_size : 0;
+	}
+	const auto request_start = trace ? SteadyNs() : 0;
+	m_scheduler.Context().GetGpu().SendUrgentCommandSync([this, vaddr, size, is_write, guest_fault, trace = trace.get()] {
+		if (trace) RecordReadbackTraceState(*trace, vaddr, size);
 		if (is_write && !IsRegionRegistered(vaddr, size)) {
+			if (trace) trace->path = "gpu_unregistered";
 			return;
 		}
 		if (TryGuestReadFromFeedback(vaddr, size, is_write)) {
+			if (trace) trace->path = "gpu_feedback";
 			return;
 		}
 		const auto read_size = guest_fault ? ReadAheadSize(vaddr, size) : size;
@@ -639,13 +679,14 @@ void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write, bool 
 		const auto pages_begin = Common::AlignDown(vaddr, TRACKER_PAGE_SIZE);
 		const auto pages_end   = Common::AlignUp(vaddr + read_size, TRACKER_PAGE_SIZE);
 		if (const auto inflight = InFlightReadbackTick(pages_begin, pages_end); inflight != 0) {
+			if (trace) trace->path = "gpu_inflight";
 			m_scheduler.Wait(inflight);
 			m_scheduler.WaitPriorityOperations(inflight);
 			std::erase_if(m_inflight_readbacks, [inflight](const InFlightReadback& readback) {
 				return readback.tick <= inflight;
 			});
 		}
-		if (DownloadMemory<false>(vaddr, read_size) ||
+		if (DownloadMemory<false>(vaddr, read_size, trace) ||
 		    !m_gpu_modified_ranges.Intersects(pages_begin, pages_end - pages_begin)) {
 			UnmarkGpuModified(vaddr, read_size);
 		}
@@ -653,6 +694,7 @@ void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write, bool 
 			m_memory_tracker.MarkRegionAsCpuModified(vaddr, size);
 		}
 	}, false);
+	if (trace) trace->total = SteadyNs() - request_start;
 }
 
 void BufferCache::ReadMemoryAsync(uint64_t vaddr, uint64_t size, bool is_write, bool guest_fault) {
@@ -863,28 +905,7 @@ void BufferCache::ReadMemoryAsyncTimed(uint64_t vaddr, uint64_t size, bool is_wr
 		}
 	};
 	const auto prepare = [&] {
-		if (trace && size != 0 && size <= UINT64_MAX - vaddr) {
-			const auto first = Common::AlignDown(vaddr, TRACKER_PAGE_SIZE);
-			const auto end = Common::AlignUp(vaddr + size, TRACKER_PAGE_SIZE);
-			const auto& [shader, immediate] = *m_trace_writers;
-			trace->request_dirty = m_gpu_modified_ranges.Intersects(vaddr, size);
-			m_gpu_modified_ranges.ForEachInRange(first, end - first, [&](uint64_t begin, uint64_t stop) {
-				trace->dirty += stop - begin;
-				const auto latest = m_write_ticks.Latest(begin, stop);
-				if (latest == UINT64_MAX) trace->unknown_tick = true;
-				else trace->writer_tick = std::max(trace->writer_tick, latest);
-				shader.ForEachInRange(begin, stop - begin, [&](uint64_t a, uint64_t b) { trace->shader += b - a; });
-				immediate.ForEachInRange(begin, stop - begin, [&](uint64_t a, uint64_t b) { trace->immediate += b - a; });
-			});
-			trace->pending = std::ranges::any_of(m_pending_writes, [&](const auto& write) {
-				return write.first < end && first < write.first + write.second;
-			});
-			trace->device_tick = m_device_address_tick;
-			trace->device_pending = m_device_address_pending;
-			trace->submitted = m_scheduler.SubmittedTick();
-			trace->imported = m_host_view->Lookup(vaddr) != 0;
-			trace->resident = IsResident(vaddr);
-		}
+		if (trace) RecordReadbackTraceState(*trace, vaddr, size);
 		if (is_write && !IsRegionRegistered(vaddr, size)) {
 			if (trace) trace->path = "unregistered";
 			return;

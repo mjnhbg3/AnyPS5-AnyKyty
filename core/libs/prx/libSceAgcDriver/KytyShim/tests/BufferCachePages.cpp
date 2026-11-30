@@ -18,8 +18,8 @@
 namespace Libs::Graphics {
 
 struct BufferCacheTestAccess {
-	static vk::BufferCopy Copy(BufferCache& cache, uint64_t address, uint64_t size) {
-		return {cache.m_storage->Offset(address), 0, size};
+	static vk::BufferCopy Copy(BufferCache& cache, uint64_t address, uint64_t size, uint64_t staging_offset = 0) {
+		return {cache.m_storage->Offset(address), staging_offset, size};
 	}
 
 	static std::array<uint64_t, 3> Count(BufferCache& cache, uint64_t address, uint64_t size,
@@ -68,7 +68,7 @@ const char* CheckReadbackCopyAttribution(BufferCache& buffers, uint64_t block) {
 	}
 	const std::array<vk::BufferCopy, 2> unaligned {{
 	    BufferCacheTestAccess::Copy(buffers, block + 4 * Page, 7),
-	    BufferCacheTestAccess::Copy(buffers, block + 4 * Page + 64, 7),
+	    BufferCacheTestAccess::Copy(buffers, block + 4 * Page + 64, 7, 64),
 	}};
 	if (BufferCacheTestAccess::Count(buffers, block + 4 * Page, 7, 0, unaligned, {}) !=
 	    std::array<uint64_t, 3> {14, 0, 0}) {

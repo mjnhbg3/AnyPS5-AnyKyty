@@ -369,6 +369,7 @@ private:
 	void AccumulateReadbackCopies(ReadbackCopyBytes& bytes, uint64_t address, uint64_t size,
 	                              uint64_t decoded_load_bytes, std::span<const vk::BufferCopy> copies,
 	                              bool follower) const;
+	void RecordReadbackTraceState(ReadbackTrace& trace, uint64_t address, uint64_t size);
 	template <bool async>
 	[[nodiscard]] bool DownloadMemory(uint64_t vaddr, uint64_t size, ReadbackTrace* trace = nullptr);
 	void               ForgetColorMetadataChecks(uint64_t vaddr, uint64_t size);
