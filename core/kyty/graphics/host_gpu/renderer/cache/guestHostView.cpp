@@ -418,10 +418,35 @@ void GuestHostView::Import(uint64_t vaddr, uint64_t size) {
 	std::vector<Imported>                            made;
 	std::vector<HoleRun>                             holes;
 	std::vector<std::pair<const uint8_t*, uint64_t>> pieces;
+	const auto import = [&](uint8_t* host, uint64_t guest, uint64_t bytes) {
+#if defined(_WIN32) && !defined(ANYPS5_KYTY_DLL)
+		if (LibKernel::Memory::WindowsSparseDirectShadowEnabled()) {
+			const auto epoch = LibKernel::Memory::BackingEpoch();
+			LibKernel::Memory::WindowsSparseDirectShadow shadow {};
+			const bool known = LibKernel::Memory::QueryWindowsSparseDirectShadow(host, bytes, JoinBytes, shadow);
+			const auto first = made.size();
+			ImportPopulated(host, guest, bytes, made, holes);
+			uint64_t imported = 0;
+			for (auto index = first; index < made.size(); ++index) imported += made[index].bytes;
+			if (known && LibKernel::Memory::BackingEpoch() == epoch) {
+				::Log::WriteToConsoleAndLog(fmt::format(
+				    "[kyty-sparse-direct-shadow] guest=0x{:x} owner={} requested_bytes={} actual_import_bytes={} "
+				    "allocated_bytes={} candidate_bytes={} candidate_runs={}\n",
+				    guest, shadow.owner, bytes, imported, shadow.allocated_bytes, shadow.candidate_bytes, shadow.candidate_runs));
+			} else {
+				::Log::WriteToConsoleAndLog(fmt::format(
+				    "[kyty-sparse-direct-shadow] guest=0x{:x} requested_bytes={} actual_import_bytes={} coverage=unknown\n",
+				    guest, bytes, imported));
+			}
+			return;
+		}
+#endif
+		ImportPopulated(host, guest, bytes, made, holes);
+	};
 	if (LibKernel::Memory::TryGetBackingPieces(begin, end - begin, pieces)) {
 		auto guest = begin;
 		for (const auto& [host, bytes]: pieces) {
-			ImportPopulated(const_cast<uint8_t*>(host), guest, bytes, made, holes);
+			import(const_cast<uint8_t*>(host), guest, bytes);
 			guest += bytes;
 		}
 	} else {
@@ -434,12 +459,12 @@ void GuestHostView::Import(uint64_t vaddr, uint64_t size) {
 				run_bytes += PageSize;
 				continue;
 			}
-			if (run != nullptr) ImportPopulated(run, run_guest, run_bytes, made, holes);
+			if (run != nullptr) import(run, run_guest, run_bytes);
 			run       = host;
 			run_guest = page;
 			run_bytes = PageSize;
 		}
-		if (run != nullptr) ImportPopulated(run, run_guest, run_bytes, made, holes);
+		if (run != nullptr) import(run, run_guest, run_bytes);
 #ifdef _WIN32
 		std::vector<std::pair<uint64_t, uint64_t>> zero_runs;
 		if (LibKernel::Memory::TryGetZeroRuns(begin, end - begin, zero_runs)) {

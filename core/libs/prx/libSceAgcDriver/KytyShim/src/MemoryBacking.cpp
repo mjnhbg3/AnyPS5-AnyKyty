@@ -32,6 +32,7 @@
 
 #ifdef _WIN32
 #include <windows.h>
+#include <winioctl.h>
 #else
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -840,6 +841,9 @@ void EnableViewOnce() {
 #endif
 	DirectMemoryWatchProtections_nid_no_patch(&OnProtectionChange);
 	state.enabled.store(true, std::memory_order_release);
+#if defined(_WIN32) && !defined(ANYPS5_KYTY_DLL)
+	if (WindowsSparseDirectShadowEnabled()) DirectMemoryEnableWindowsSparseShadow_nid_no_patch();
+#endif
 }
 
 }
@@ -1082,6 +1086,68 @@ bool TryGetPopulatedRuns(const uint8_t* host, uint64_t size, uint64_t join, std:
 	return true;
 #endif
 }
+
+#if defined(_WIN32) && !defined(ANYPS5_KYTY_DLL)
+bool WindowsSparseDirectShadowEnabled() noexcept {
+	static const bool enabled = [] {
+		const auto* value = std::getenv("ANYPS5_WINDOWS_SPARSE_DIRECT_SHADOW");
+		return value != nullptr && std::string_view(value) == "1";
+	}();
+	return enabled;
+}
+
+bool QueryWindowsSparseDirectShadow(const uint8_t* host, uint64_t size, uint64_t join, WindowsSparseDirectShadow& shadow) noexcept {
+	shadow = {};
+	if (!WindowsSparseDirectShadowEnabled() || size == 0 || (size & PageMask) != 0) return false;
+	const auto epoch = BackingEpoch();
+	void* file = nullptr;
+	uint64_t offset = 0;
+	uint64_t owner = 0;
+	if (!ResolveWindowsSparseDirectBacking_nid_no_patch(host, size, &offset, &file, &owner)) return false;
+	constexpr auto max_offset = static_cast<uint64_t>(INT64_MAX);
+	if ((offset & PageMask) != 0 || offset > max_offset || size > max_offset - offset) {
+		CloseHandle(file);
+		return false;
+	}
+	FILE_ALLOCATED_RANGE_BUFFER request {};
+	request.FileOffset.QuadPart = static_cast<LONGLONG>(offset);
+	request.Length.QuadPart = static_cast<LONGLONG>(size);
+	std::array<FILE_ALLOCATED_RANGE_BUFFER, 512> extents;
+	DWORD returned = 0;
+	const auto queried = DeviceIoControl(file, FSCTL_QUERY_ALLOCATED_RANGES, &request, sizeof(request), extents.data(),
+	                                     sizeof(extents), &returned, nullptr);
+	CloseHandle(file);
+	if (!queried || returned > sizeof(extents) || returned % sizeof(extents[0]) != 0 || BackingEpoch() != epoch) return false;
+
+	WindowsSparseDirectShadow result {owner, 0, 0, 0};
+	uint64_t last_extent = 0;
+	uint64_t last_candidate = 0;
+	for (size_t index = 0; index < returned / sizeof(extents[0]); ++index) {
+		const auto& extent = extents[index];
+		if (extent.FileOffset.QuadPart < 0 || extent.Length.QuadPart <= 0) return false;
+		const auto first = static_cast<uint64_t>(extent.FileOffset.QuadPart);
+		const auto length = static_cast<uint64_t>(extent.Length.QuadPart);
+		if (first < last_extent || length > max_offset - first) return false;
+		last_extent = first + length;
+		const auto clipped_start = std::max(offset, first);
+		const auto clipped_end = std::min(offset + size, last_extent);
+		if (clipped_start >= clipped_end) return false;
+		result.allocated_bytes += clipped_end - clipped_start;
+
+		const auto begin = (clipped_start - offset) & ~PageMask;
+		const auto end = ((clipped_end - offset) + PageMask) & ~PageMask;
+		if (result.candidate_runs == 0 || (begin > last_candidate && begin - last_candidate > join)) {
+			++result.candidate_runs;
+			result.candidate_bytes += end - begin;
+		} else if (end > last_candidate) {
+			result.candidate_bytes += end - last_candidate;
+		}
+		last_candidate = end;
+	}
+	shadow = result;
+	return true;
+}
+#endif
 
 bool TryGetZeroRuns(uint64_t vaddr, uint64_t size, std::vector<std::pair<uint64_t, uint64_t>>& runs) {
 	runs.clear();

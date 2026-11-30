@@ -30,6 +30,10 @@
 #include <thread>
 #include <vector>
 
+#ifdef _WIN32
+#include <windows.h>
+#endif
+
 namespace Libs::Graphics {
 
 struct MirrorWindowsTestAccess {
@@ -1217,6 +1221,101 @@ uint64_t ShmemBytes() {
 	return bytes;
 }
 
+#ifdef _WIN32
+const char* CheckWindowsSparseDirectImport(GraphicContext& graphics) {
+	using namespace Libs::LibKernel::Memory;
+	if (!WindowsSparseDirectShadowEnabled()) return nullptr;
+	constexpr uint64_t MiB = 1024 * 1024;
+	constexpr uint64_t PhysicalBytes = 8 * MiB;
+	constexpr uint64_t Bytes = 4 * MiB;
+	constexpr uint64_t FileOffset = MiB;
+	constexpr uint64_t Address = 960 * GuestMirror::GiB - 64 * MiB;
+	const uint8_t* base = nullptr;
+	uint64_t guest_bytes = 0;
+	uint64_t view_bytes = 0;
+	if (!GuestViewRange(&base, &guest_bytes, &view_bytes)) return "the Windows sparse direct fixture has no guest view";
+	const auto limit = static_cast<int64_t>(sceKernelGetDirectMemorySize());
+	int64_t physical = 0;
+	if (sceKernelAllocateDirectMemory(limit - 64 * MiB, limit, PhysicalBytes, 0x10000, 0, &physical) != 0) {
+		return "could not allocate the Windows sparse direct fixture";
+	}
+	void* guest = reinterpret_cast<void*>(Address);
+	if (sceKernelMapDirectMemory(&guest, Bytes, CpuReadWrite, 0x10, physical + FileOffset, 0) != 0 ||
+	    reinterpret_cast<uint64_t>(guest) != Address) {
+		sceKernelReleaseDirectMemory(physical, PhysicalBytes);
+		return "could not map the Windows sparse direct fixture";
+	}
+	const auto verify = [&]() -> const char* {
+		auto* words = static_cast<uint64_t*>(guest);
+		constexpr uint64_t Middle = Bytes / sizeof(uint64_t) / 2;
+		constexpr uint64_t Last = Bytes / sizeof(uint64_t) - 1;
+		if (words[0] != 0 || words[Last] != 0) return "the new Windows direct view did not start zeroed";
+		words[0] = 0x125e20271dc7efe1;
+		words[Last] = 0x9546b28be97628cd;
+		if (!FlushViewOfFile(guest, Bytes)) return "could not flush the Windows sparse direct fixture";
+		std::vector<std::pair<const uint8_t*, uint64_t>> pieces;
+		if (!TryGetBackingPieces(Address, Bytes, pieces) || pieces.size() != 1 || pieces[0].second != Bytes) {
+			return "the Windows sparse direct fixture has no contiguous backing view";
+		}
+		WindowsSparseDirectShadow shadow {};
+		const auto* host = pieces[0].first;
+		if (!QueryWindowsSparseDirectShadow(host, Bytes, GuestHostView::JoinBytes, shadow) ||
+		    shadow.candidate_runs != 2 || shadow.candidate_bytes >= Bytes / 2) {
+			return "the Windows sparse direct fixture did not find two allocated edges";
+		}
+		const auto initial = shadow;
+		const auto* prefix = reinterpret_cast<const uint8_t*>(reinterpret_cast<uintptr_t>(host) - GuestHostView::PageSize);
+		if (QueryWindowsSparseDirectShadow(prefix, GuestHostView::PageSize, GuestHostView::JoinBytes, shadow) ||
+		    QueryWindowsSparseDirectShadow(host, Bytes + GuestHostView::PageSize, GuestHostView::JoinBytes, shadow)) {
+			return "the Windows sparse direct fixture reported coverage beyond the opened span";
+		}
+		if (words[Middle] != 0) return "the Windows direct hole did not start zeroed";
+		words[Middle] = 0x66cf40a19c8e56ca;
+		if (!FlushViewOfFile(guest, Bytes) || !QueryWindowsSparseDirectShadow(host, Bytes, GuestHostView::JoinBytes, shadow) ||
+		    shadow.owner != initial.owner || shadow.allocated_bytes <= initial.allocated_bytes || shadow.candidate_runs != 3) {
+			return "the Windows sparse direct fixture did not discover a late write in the hole";
+		}
+		RenderContext renderer(graphics);
+		CommandProcessor producer(renderer, 0);
+		producer.Reset();
+		auto& scheduler = renderer.GetCommandScheduler();
+		scheduler.Begin(producer.GetCtx(), producer.GetUcfg(), producer.GetShCtx());
+		const auto* view = renderer.GetBufferCache().GetGuestHostView();
+		if (view == nullptr || !view->Enabled()) return "the Windows sparse direct fixture requires host imports";
+		renderer.MapMemory(Address, Bytes);
+		renderer.PrepareBda(false, false);
+		const auto* failure = [&]() -> const char* {
+			if (view->Totals().bytes != Bytes || view->Totals().holes != 0) return "shadow coverage changed the actual import";
+			AddressReader reader(graphics, scheduler, sizeof(uint64_t));
+			const auto reads = [&](uint64_t index) {
+				const auto device = view->Lookup(Address + index * sizeof(uint64_t));
+				if (device == 0) return false;
+				reader.Record(scheduler, device, sizeof(uint64_t));
+				Finish(scheduler);
+				const auto result = reader.Words(sizeof(uint64_t));
+				return std::memcmp(result.data(), words + index, sizeof(uint64_t)) == 0;
+			};
+			constexpr uint64_t Late = Middle - MiB / (2 * sizeof(uint64_t));
+			for (const uint64_t index: {uint64_t {0}, Late, Middle, Last}) {
+				if (!reads(index)) return "Windows whole-import fallback bytes differ on the GPU";
+			}
+			words[Late] = 0xd27056caff559ed0;
+			if (!reads(Late)) return "the Windows import missed a write after the first GPU read";
+			return nullptr;
+		}();
+		renderer.UnmapMemory(Address, Bytes);
+		Finish(scheduler);
+		if (failure == nullptr) std::printf("%s: Windows sparse direct shadow kept the whole import and GPU reads\n", Name);
+		return failure;
+	};
+	const auto* failure = verify();
+	const int unmapped = sceKernelMunmap(Address, Bytes);
+	const int released = sceKernelReleaseDirectMemory(physical, PhysicalBytes);
+	if ((unmapped != 0 || released != 0) && failure == nullptr) return "could not release the Windows sparse direct fixture";
+	return failure;
+}
+#endif
+
 const char* CheckSparseImport(GraphicContext& graphics) {
 #ifdef _WIN32
 	static_cast<void>(graphics);
@@ -1410,6 +1509,9 @@ extern "C" int RunKytyMirrorWindowsTest() {
 	if (failure == nullptr && g_skipped.empty()) failure = CheckTableReach(graphics, address, true);
 	if (failure == nullptr && g_skipped.empty()) failure = CheckSparseImport(graphics);
 	if (failure == nullptr && g_skipped.empty()) failure = CheckManyImports(graphics);
+#ifdef _WIN32
+	if (failure == nullptr && g_skipped.empty()) failure = CheckWindowsSparseDirectImport(graphics);
+#endif
 	if (sceKernelMunmap(address, GuestBytes) != 0) {
 		std::fprintf(stderr, "%s: FAILED: could not unmap guest backing\n", Name);
 		return 1;

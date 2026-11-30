@@ -59,6 +59,7 @@
 #else
 #include <thread>
 #include <windows.h>
+#include <winioctl.h>
 #include "prx/libc/include/WindowsDescriptor.hpp"
 
 static constexpr int PROT_NONE = 0;
@@ -97,6 +98,7 @@ static constexpr std::size_t GuestChunkBytes = std::size_t{1} << 30;
 
 struct GuestView {
     std::atomic<bool> enabled{false};
+    std::atomic<bool> sparseUsed{false};
     std::atomic<DirectMemoryViewObserver> observer{nullptr};
     std::atomic<DirectMemoryProtectionObserver> protectionObserver{nullptr};
     std::vector<HANDLE> chunks;
@@ -109,6 +111,9 @@ struct GuestView {
         std::uintptr_t end;
         HANDLE section;
         std::uint64_t offset;
+        HANDLE file = nullptr;
+        std::uint64_t owner = 0;
+        bool queryable = true;
     };
     std::map<std::uintptr_t, DirectView> directViews;
 };
@@ -231,6 +236,54 @@ static std::uint8_t* DirectViewAddress(std::uint64_t physical) {
     return View().view + View().guestBytes + physical;
 }
 
+static std::atomic<bool> g_windowsSparseShadowEnabled{false};
+
+static bool SparseDirectSpanAvailable(std::uint64_t physical, std::size_t bytes) {
+    auto& view = View();
+    if (!view.enabled.load(std::memory_order_acquire)) return false;
+    const auto start = reinterpret_cast<std::uintptr_t>(DirectViewAddress(physical));
+    std::lock_guard lock(view.lock);
+    const auto next = view.directViews.lower_bound(start);
+    return (next == view.directViews.end() || next->first >= start + bytes) &&
+           (next == view.directViews.begin() || std::prev(next)->second.end <= start);
+}
+
+static HANDLE TryCreateSparseDirectSection(std::size_t bytes, HANDLE& backingFile, std::uint64_t& backingOwner) {
+    wchar_t directory[MAX_PATH]{};
+    const auto length = GetTempPathW(MAX_PATH, directory);
+    if (length == 0 || length >= MAX_PATH) return nullptr;
+    wchar_t volume[MAX_PATH]{};
+    if (!GetVolumePathNameW(directory, volume, MAX_PATH) || GetDriveTypeW(volume) != DRIVE_FIXED) return nullptr;
+    wchar_t filesystem[MAX_PATH]{};
+    DWORD flags = 0;
+    if (!GetVolumeInformationW(volume, nullptr, 0, nullptr, nullptr, &flags, filesystem, MAX_PATH) ||
+        (flags & FILE_SUPPORTS_SPARSE_FILES) == 0 || std::wstring_view(filesystem) != L"NTFS") return nullptr;
+
+    static std::atomic<std::uint64_t> owners{0};
+    const auto owner = owners.fetch_add(1, std::memory_order_relaxed) + 1;
+    const auto path = std::wstring(directory, length) + L"AnyPS5-direct-memory-" + std::to_wstring(GetCurrentProcessId()) +
+                      L"-" + std::to_wstring(GetTickCount64()) + L"-" + std::to_wstring(owner) + L".tmp";
+    const auto file = CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE | GENERIC_EXECUTE | DELETE,
+                                  FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, CREATE_NEW,
+                                  FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return nullptr;
+    DWORD returned = 0;
+    LARGE_INTEGER size{};
+    size.QuadPart = static_cast<LONGLONG>(bytes);
+    HANDLE section = nullptr;
+    if (DeviceIoControl(file, FSCTL_SET_SPARSE, nullptr, 0, nullptr, 0, &returned, nullptr) &&
+        SetFilePointerEx(file, size, nullptr, FILE_BEGIN) && SetEndOfFile(file)) {
+        section = CreateFileMappingW(file, nullptr, PAGE_EXECUTE_READWRITE, 0, 0, nullptr);
+    }
+    if (section == nullptr) {
+        CloseHandle(file);
+        return nullptr;
+    }
+    backingFile = file;
+    backingOwner = owner;
+    return section;
+}
+
 static void CoalesceDirectView(GuestView& view, std::uintptr_t start, std::uintptr_t end) {
     const auto regionStart = reinterpret_cast<std::uintptr_t>(DirectViewAddress(0));
     const auto after = view.directViews.lower_bound(end);
@@ -240,7 +293,8 @@ static void CoalesceDirectView(GuestView& view, std::uintptr_t start, std::uintp
     VirtualFree(reinterpret_cast<void*>(freeStart), freeEnd - freeStart, MEM_RELEASE | MEM_COALESCE_PLACEHOLDERS);
 }
 
-static void PlaceDirectView(GuestView& view, std::uintptr_t start, std::uintptr_t end, HANDLE section, std::uint64_t offset) {
+static void PlaceDirectView(GuestView& view, std::uintptr_t start, std::uintptr_t end, HANDLE section, std::uint64_t offset,
+                            HANDLE file = nullptr, std::uint64_t owner = 0, bool queryable = true) {
     using MapFunction = PVOID(WINAPI*)(HANDLE, HANDLE, PVOID, ULONG64, SIZE_T, ULONG, ULONG, void*, ULONG);
     static const auto map = reinterpret_cast<MapFunction>(GetProcAddress(GetModuleHandleW(L"kernelbase.dll"), "MapViewOfFile3"));
     if (map == nullptr) throw std::runtime_error("MapViewOfFile3 is not available: the kyty GPU backend needs Windows 10 version 1803 or later");
@@ -249,14 +303,17 @@ static void PlaceDirectView(GuestView& view, std::uintptr_t start, std::uintptr_
     MEMORY_BASIC_INFORMATION memory{};
     if (VirtualQuery(address, &memory, sizeof(memory)) != sizeof(memory)) throw std::system_error(static_cast<int>(GetLastError()), std::system_category(), "query the direct memory view");
     if (memory.State != MEM_RESERVE || reinterpret_cast<std::uintptr_t>(memory.BaseAddress) + memory.RegionSize < end) throw std::runtime_error("the direct memory view has no free range for a backing");
+    const auto [entry, inserted] = view.directViews.try_emplace(start, GuestView::DirectView{end, section, offset, file, owner, queryable});
+    if (!inserted) throw std::logic_error("direct memory view already has a backing");
     VirtualFree(address, bytes, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER);
     if (map(section, GetCurrentProcess(), address, offset, bytes, MEM_REPLACE_PLACEHOLDER, PAGE_READWRITE, nullptr, 0) == nullptr) {
         const auto error = static_cast<int>(GetLastError());
+        view.directViews.erase(entry);
+        CoalesceDirectView(view, start, end);
         char message[160];
         std::snprintf(message, sizeof(message), "map a direct memory backing into the view at physical 0x%llx+0x%zx, section offset 0x%llx", static_cast<unsigned long long>(start - reinterpret_cast<std::uintptr_t>(DirectViewAddress(0))), bytes, static_cast<unsigned long long>(offset));
         throw std::system_error(error, std::system_category(), message);
     }
-    view.directViews.emplace(start, GuestView::DirectView{end, section, offset});
 }
 static void MapDirectView(HANDLE section, std::uint64_t physical, std::size_t bytes) {
     using UnmapFunction = BOOL(WINAPI*)(HANDLE, PVOID, ULONG);
@@ -268,9 +325,7 @@ static void MapDirectView(HANDLE section, std::uint64_t physical, std::size_t by
     std::lock_guard lock(view.lock);
     struct Kept {
         std::uintptr_t start;
-        std::uintptr_t end;
-        HANDLE section;
-        std::uint64_t offset;
+        GuestView::DirectView view;
     };
     std::vector<Kept> kept;
     auto spanStart = start;
@@ -283,15 +338,26 @@ static void MapDirectView(HANDLE section, std::uint64_t physical, std::size_t by
         }
         if (unmap == nullptr || !unmap(GetCurrentProcess(), reinterpret_cast<void*>(older->first), MEM_PRESERVE_PLACEHOLDER))
             throw std::system_error(static_cast<int>(GetLastError()), std::system_category(), "replace a direct memory backing in the view");
-        if (older->first < start) kept.push_back({older->first, start, older->second.section, older->second.offset});
-        if (older->second.end > end) kept.push_back({end, older->second.end, older->second.section, older->second.offset + (end - older->first)});
+        if (older->first < start) {
+            auto piece = older->second;
+            piece.end = start;
+            kept.push_back({older->first, piece});
+        }
+        if (older->second.end > end) {
+            auto piece = older->second;
+            piece.offset += end - older->first;
+            kept.push_back({end, piece});
+        }
         spanStart = std::min(spanStart, older->first);
         spanEnd = std::max(spanEnd, older->second.end);
         older = view.directViews.erase(older);
         replaced = true;
     }
     if (replaced) CoalesceDirectView(view, spanStart, spanEnd);
-    for (const auto& piece : kept) PlaceDirectView(view, piece.start, piece.end, piece.section, piece.offset);
+    for (const auto& piece : kept) {
+        PlaceDirectView(view, piece.start, piece.view.end, piece.view.section, piece.view.offset, piece.view.file, piece.view.owner,
+                        piece.view.queryable);
+    }
     PlaceDirectView(view, start, end, section, 0);
 }
 
@@ -304,7 +370,13 @@ static void UnmapDirectView(HANDLE section, std::uint64_t physical, std::size_t 
     const auto end = start + bytes;
     std::lock_guard lock(view.lock);
     for (auto piece = view.directViews.lower_bound(start); piece != view.directViews.end() && piece->first < end;) {
-        if (piece->second.section != section || !unmap(GetCurrentProcess(), reinterpret_cast<void*>(piece->first), MEM_PRESERVE_PLACEHOLDER)) {
+        if (piece->second.section != section) {
+            ++piece;
+            continue;
+        }
+        piece->second.file = nullptr;
+        piece->second.owner = 0;
+        if (!unmap(GetCurrentProcess(), reinterpret_cast<void*>(piece->first), MEM_PRESERVE_PLACEHOLDER)) {
             ++piece;
             continue;
         }
@@ -312,6 +384,58 @@ static void UnmapDirectView(HANDLE section, std::uint64_t physical, std::size_t 
         const auto pieceEnd = piece->second.end;
         piece = view.directViews.erase(piece);
         CoalesceDirectView(view, pieceStart, pieceEnd);
+    }
+}
+
+static std::vector<std::pair<std::uint64_t, std::size_t>> EnsureSparseDirectView(HANDLE section, HANDLE file, std::uint64_t owner,
+                                                                               std::uint64_t physical, std::uint64_t offset, std::size_t bytes) {
+    auto& view = View();
+    const auto start = reinterpret_cast<std::uintptr_t>(DirectViewAddress(physical));
+    const auto end = start + bytes;
+    std::unique_lock lock(view.lock);
+    std::vector<std::pair<std::uint64_t, std::size_t>> opened;
+    auto next = view.directViews.upper_bound(start);
+    if (next != view.directViews.begin() && std::prev(next)->second.end > start) --next;
+    for (auto cursor = start; cursor < end;) {
+        if (next != view.directViews.end() && next->first <= cursor) {
+            const auto& mapped = next->second;
+            if (mapped.section != section || mapped.file != file || mapped.owner != owner ||
+                mapped.offset + cursor - next->first != offset + cursor - start) {
+                throw std::logic_error("sparse direct memory view overlaps a different backing");
+            }
+            cursor = std::min(end, mapped.end);
+            ++next;
+        } else {
+            const auto stop = next == view.directViews.end() ? end : std::min(end, next->first);
+            opened.emplace_back(physical + cursor - start, stop - cursor);
+            cursor = stop;
+        }
+    }
+    std::size_t mapped = 0;
+    try {
+        for (const auto& [at, size] : opened) {
+            const auto address = reinterpret_cast<std::uintptr_t>(DirectViewAddress(at));
+            PlaceDirectView(view, address, address + size, section, offset + at - physical, file, owner);
+            ++mapped;
+        }
+    } catch (...) {
+        lock.unlock();
+        for (std::size_t index = 0; index < mapped; ++index) UnmapDirectView(section, opened[index].first, opened[index].second);
+        throw;
+    }
+    return opened;
+}
+
+static void RevokeSparseDirectCoverage(std::uint64_t physical, std::size_t bytes) {
+    auto& view = View();
+    if (!view.sparseUsed.load(std::memory_order_relaxed)) return;
+    const auto start = reinterpret_cast<std::uintptr_t>(DirectViewAddress(physical));
+    const auto end = start + bytes;
+    std::lock_guard lock(view.lock);
+    auto entry = view.directViews.upper_bound(start);
+    if (entry != view.directViews.begin() && std::prev(entry)->second.end > start) --entry;
+    for (; entry != view.directViews.end() && entry->first < end; ++entry) {
+        if (entry->second.file != nullptr) entry->second.queryable = false;
     }
 }
 #endif
@@ -936,7 +1060,13 @@ public:
         static_cast<void>(start);
 #endif
         const auto size = static_cast<std::uint64_t>(bytes);
-        if (SectionPoolEnabled()) section = SectionPool::Get().Take(bytes);
+#if defined(ANYPS5_KYTY)
+        if (g_windowsSparseShadowEnabled.load(std::memory_order_acquire) && SparseDirectSpanAvailable(start, bytes)) {
+            section = TryCreateSparseDirectSection(bytes, sparseFile, sparseOwner);
+            if (section != nullptr) View().sparseUsed.store(true, std::memory_order_relaxed);
+        }
+#endif
+        if (section == nullptr && SectionPoolEnabled()) section = SectionPool::Get().Take(bytes);
         if (!section) section = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_EXECUTE_READWRITE | SEC_RESERVE, static_cast<DWORD>(size >> 32), static_cast<DWORD>(size), nullptr);
         if (!section) {
             const auto error = static_cast<int>(GetLastError());
@@ -946,7 +1076,7 @@ public:
         }
 #if defined(ANYPS5_KYTY)
         try {
-            MapDirectView(section, fileOffset, bytes);
+            if (sparseFile == nullptr) MapDirectView(section, fileOffset, bytes);
         } catch (...) {
             CloseHandle(section);
             throw;
@@ -979,7 +1109,9 @@ public:
 #endif
 #if defined(_WIN32) && defined(ANYPS5_KYTY)
     std::uint64_t FileOffset() const { return fileOffset; }
-    void MapIntoView() const { MapDirectView(section, fileOffset, bytes); }
+    void MapIntoView() const {
+        if (sparseFile == nullptr) MapDirectView(section, fileOffset, bytes);
+    }
 #endif
 
     ~PhysicalBacking() {
@@ -987,6 +1119,12 @@ public:
 #elif defined(_WIN32)
 #if defined(ANYPS5_KYTY)
         UnmapDirectView(section, fileOffset, bytes);
+        if (sparseFile != nullptr) {
+            GuestArena::GuestArenaForgetSection_nid_postfix(section);
+            CloseHandle(section);
+            CloseHandle(sparseFile);
+            return;
+        }
 #endif
         if (!SectionPoolEnabled()) {
             GuestArena::GuestArenaForgetSection_nid_postfix(section);
@@ -1010,6 +1148,18 @@ public:
         static_cast<void>(protection);
         GuestArena::GuestArenaCommit_nid_postfix(reinterpret_cast<void*>(address), bytes, 0x04, PS5_PAGE_SIZE);
 #elif defined(_WIN32)
+#if defined(ANYPS5_KYTY)
+        if (sparseFile != nullptr) {
+            const auto opened = EnsureSparseDirectView(section, sparseFile, sparseOwner, fileOffset + offset, offset, bytes);
+            try {
+                GuestArena::GuestArenaMapDirect_nid_postfix(reinterpret_cast<void*>(address), bytes, section, offset, WinProtFromPosix(protection));
+            } catch (...) {
+                for (const auto& [at, size] : opened) UnmapDirectView(section, at, size);
+                throw;
+            }
+            return;
+        }
+#endif
         GuestArena::GuestArenaMapDirect_nid_postfix(reinterpret_cast<void*>(address), bytes, section, offset, WinProtFromPosix(protection));
 #elif defined(__APPLE__)
         auto target = static_cast<mach_vm_address_t>(address);
@@ -1028,6 +1178,8 @@ private:
     HANDLE section = nullptr;
 #if defined(ANYPS5_KYTY)
     std::uint64_t fileOffset = 0;
+    HANDLE sparseFile = nullptr;
+    std::uint64_t sparseOwner = 0;
 #endif
 #elif defined(__APPLE__)
     mach_port_t entry = MACH_PORT_NULL;
@@ -2650,6 +2802,9 @@ void ForgetDirectMemory(int64_t start, size_t len) {
     const auto first = static_cast<std::uint64_t>(start);
     std::lock_guard lock(g_directLock);
     ValidatePhysicalRange(first, len);
+#if defined(_WIN32) && defined(ANYPS5_KYTY)
+    RevokeSparseDirectCoverage(first, len);
+#endif
     SplitPhysicalBlock(first);
     SplitPhysicalBlock(first + len);
     g_physBlocks.erase(g_physBlocks.lower_bound(first), g_physBlocks.lower_bound(first + len));
@@ -2964,6 +3119,46 @@ int DoMunmap_nid_no_patch(void* addr, std::size_t len) {
 #ifdef _WIN32
 bool DirectMemoryCommitGuestFile_nid_no_patch(void* addr, std::size_t len, std::uint32_t winProt) {
     return CommitGuestFile(addr, len, static_cast<DWORD>(winProt));
+}
+
+void DirectMemoryEnableWindowsSparseShadow_nid_no_patch() noexcept {
+    g_windowsSparseShadowEnabled.store(true, std::memory_order_release);
+}
+
+bool ResolveWindowsSparseDirectBacking_nid_no_patch(const std::uint8_t* host, std::size_t bytes,
+                                                    std::uint64_t* offset, void** file, std::uint64_t* owner) {
+    if (offset == nullptr || file == nullptr || owner == nullptr) return false;
+    *offset = 0;
+    *file = nullptr;
+    *owner = 0;
+    auto& view = View();
+    if (host == nullptr || bytes == 0 || !view.enabled.load(std::memory_order_acquire)) return false;
+    const auto start = reinterpret_cast<std::uintptr_t>(host);
+    const auto base = reinterpret_cast<std::uintptr_t>(DirectViewAddress(0));
+    const auto directBytes = view.viewBytes - view.guestBytes;
+    if (start < base || start - base >= directBytes || bytes > directBytes - (start - base)) return false;
+
+    std::lock_guard lock(view.lock);
+    auto entry = view.directViews.upper_bound(start);
+    if (entry == view.directViews.begin()) return false;
+    --entry;
+    if (start >= entry->second.end || entry->second.file == nullptr || entry->second.owner == 0) return false;
+    const auto backingFile = entry->second.file;
+    const auto backingOwner = entry->second.owner;
+    const auto backingOffset = entry->second.offset + start - entry->first;
+    const auto end = start + bytes;
+    for (auto cursor = start; cursor < end; ++entry) {
+        if (entry == view.directViews.end() || entry->first > cursor || entry->second.end <= cursor || !entry->second.queryable ||
+            entry->second.file != backingFile || entry->second.owner != backingOwner ||
+            entry->second.offset + cursor - entry->first != backingOffset + cursor - start) return false;
+        cursor = entry->second.end;
+    }
+    HANDLE duplicate = nullptr;
+    if (!DuplicateHandle(GetCurrentProcess(), backingFile, GetCurrentProcess(), &duplicate, 0, FALSE, DUPLICATE_SAME_ACCESS)) return false;
+    *offset = backingOffset;
+    *file = duplicate;
+    *owner = backingOwner;
+    return true;
 }
 #endif
 #endif

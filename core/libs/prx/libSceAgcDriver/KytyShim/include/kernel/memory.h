@@ -141,6 +141,17 @@ bool                   TryReadBufferBacking(uint64_t vaddr, void* data, uint64_t
 bool TryGetBackingPieces(uint64_t vaddr, uint64_t size, std::vector<std::pair<const uint8_t*, uint64_t>>& pieces);
 bool TryGetSparseBackingPieces(uint64_t vaddr, uint64_t size, std::vector<std::pair<const uint8_t*, uint64_t>>& pieces);
 bool TryGetPopulatedRuns(const uint8_t* host, uint64_t size, uint64_t join, std::vector<std::pair<uint64_t, uint64_t>>& runs);
+#if defined(_WIN32) && !defined(ANYPS5_KYTY_DLL)
+struct WindowsSparseDirectShadow {
+	uint64_t owner;
+	uint64_t allocated_bytes;
+	uint64_t candidate_bytes;
+	uint64_t candidate_runs;
+};
+[[nodiscard]] bool WindowsSparseDirectShadowEnabled() noexcept;
+[[nodiscard]] bool QueryWindowsSparseDirectShadow(const uint8_t* host, uint64_t size, uint64_t join,
+                                                  WindowsSparseDirectShadow& shadow) noexcept;
+#endif
 bool TryGetZeroRuns(uint64_t vaddr, uint64_t size, std::vector<std::pair<uint64_t, uint64_t>>& runs);
 [[nodiscard]] uint64_t BackingFileBlocks();
 [[nodiscard]] bool     TryGetBackingFileBlocks(uint64_t& guest, uint64_t& direct);
