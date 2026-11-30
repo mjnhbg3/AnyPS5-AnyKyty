@@ -7,6 +7,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <initializer_list>
+#include <span>
 #ifndef _WIN32
 #include <csignal>
 #include <sys/mman.h>
@@ -267,6 +268,68 @@ void Decoding() {
     Require(Register({0x0F, 0xA5, 0x08}) == -1, "shld [rax], ecx, cl would be replayed");
 }
 
+void BulkStoreDecoding() {
+    constexpr std::uint64_t Address = 0x3ffc;
+    constexpr std::uint64_t DirectionFlag = 0x400;
+    constexpr std::array<std::uint8_t, 2> byte_store {0xf3, 0xaa};
+    constexpr std::array<std::uint8_t, 3> word_store {0xf3, 0x66, 0xab};
+    constexpr std::array<std::uint8_t, 3> word_store_reversed {0x66, 0xf3, 0xab};
+    constexpr std::array<std::uint8_t, 2> dword_store {0xf3, 0xab};
+    constexpr std::array<std::uint8_t, 3> qword_store {0xf3, 0x48, 0xab};
+    constexpr std::array<std::uint8_t, 3> short_address {0x67, 0xf3, 0xaa};
+    constexpr std::array<std::uint8_t, 2> rep_movs {0xf3, 0xa4};
+    constexpr std::array<std::uint8_t, 2> repne_stos {0xf2, 0xaa};
+    const auto check_fetch = [](std::span<const std::uint8_t> available, std::size_t expected, std::size_t calls) {
+        std::uint8_t code[3] {};
+        std::size_t reads = 0;
+        const auto size = Replay::ReadBulkStoreInstruction(code, [&](std::size_t index, std::uint8_t& byte) {
+            ++reads;
+            if (index >= available.size()) return false;
+            byte = available[index];
+            return true;
+        });
+        Require(size == expected && reads == calls, "bulk-store fetch read an unexpected instruction byte");
+    };
+    check_fetch(byte_store, 2, 2);
+    check_fetch(qword_store, 3, 3);
+    check_fetch(std::span(qword_store).first(2), 0, 3);
+    check_fetch(short_address, 0, 1);
+    const auto check = [](std::span<const std::uint8_t> code, std::uint64_t count, std::uint64_t size) {
+        const auto range = Replay::DecodeBulkStore(code, Address, count, 0, Address);
+        Require(range.begin == Address && range.size == size, "wrong forward bulk-store range");
+    };
+    check(byte_store, 3, 3);
+    check(word_store, 3, 6);
+    check(word_store_reversed, 3, 6);
+    check(dword_store, 3, 12);
+    check(qword_store, 3, 24);
+
+    const auto crosses_page = Replay::DecodeBulkStore(qword_store, Address, 2, 0, Address + 4);
+    Require(crosses_page.begin == Address && crosses_page.size == 16, "a cross-page element was not recognized");
+    const auto resumed = Replay::DecodeBulkStore(byte_store, Address + 4, 2, 0, Address + 4);
+    Require(resumed.begin == Address + 4 && resumed.size == 2, "a restarted store includes completed iterations");
+    const auto backward = Replay::DecodeBulkStore(qword_store, Address, 3, DirectionFlag, Address + 4);
+    Require(backward.begin == Address - 16 && backward.size == 24, "wrong backward bulk-store range");
+    Require(!Replay::DecodeBulkStore(qword_store, Address, 2, 0, Address + 8).size,
+            "a fault outside the current element was attributed");
+    Require(!Replay::DecodeBulkStore(byte_store, Address, 0, 0, Address).size, "a zero-count store was accepted");
+    Require(!Replay::DecodeBulkStore(qword_store, Address, UINT64_MAX, 0, Address).size,
+            "an overflowing store count was accepted");
+    Require(!Replay::DecodeBulkStore(byte_store, UINT64_MAX - 1, 2, 0, UINT64_MAX - 1).size,
+            "an overflowing forward range was accepted");
+    Require(!Replay::DecodeBulkStore(qword_store, 4, 2, DirectionFlag, 4).size,
+            "an underflowing backward range was accepted");
+    Require(!Replay::DecodeBulkStore(qword_store, UINT64_MAX - 3, 2, DirectionFlag, UINT64_MAX - 3).size,
+            "an overflowing backward range was accepted");
+    Require(!Replay::DecodeBulkStore(std::span(qword_store).first(2), Address, 1, 0, Address).size,
+            "a truncated bulk-store instruction was accepted");
+    Require(!Replay::DecodeBulkStore({}, Address, 1, 0, Address).size &&
+                !Replay::DecodeBulkStore(short_address, Address, 1, 0, Address).size &&
+                !Replay::DecodeBulkStore(rep_movs, Address, 1, 0, Address).size &&
+                !Replay::DecodeBulkStore(repne_stos, Address, 1, 0, Address).size,
+            "an unsupported bulk-store instruction was accepted");
+}
+
 void Replaying() {
     std::uint64_t base   = 0;
     std::uint64_t value  = 0;
@@ -325,6 +388,7 @@ void Replaying() {
 
 int main() {
     Decoding();
+    BulkStoreDecoding();
 #ifdef _WIN32
     const HANDLE mapping = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, PageSize, nullptr);
     Require(mapping != nullptr, "could not create the page mapping");

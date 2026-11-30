@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <cstring>
 #include <initializer_list>
+#include <span>
 #ifdef _WIN32
 #include <windows.h>
 #else
@@ -403,6 +404,46 @@ inline std::uint8_t PlainLoadSize(const std::uint8_t* code) {
     const bool rex = (code[0] & 0xf0u) == 0x40u;
     if (code[rex ? 1 : 0] != 0x8b) return 0;
     return rex && (code[0] & 8u) != 0 ? 8 : 4;
+}
+
+struct BulkStoreRange {
+    std::uint64_t begin = 0;
+    std::uint64_t size  = 0;
+};
+
+template <typename ReadByte>
+std::size_t ReadBulkStoreInstruction(std::uint8_t (&code)[3], ReadByte read) {
+    if (!read(0, code[0]) || (code[0] != 0xf3 && code[0] != 0x66) || !read(1, code[1])) return 0;
+
+    const bool third_byte = (code[0] == 0xf3 && (code[1] == 0x66 || code[1] == 0x48)) ||
+                            (code[0] == 0x66 && code[1] == 0xf3);
+    if (!third_byte) return 2;
+    return read(2, code[2]) ? 3 : 0;
+}
+
+inline BulkStoreRange DecodeBulkStore(std::span<const std::uint8_t> code, std::uint64_t destination, std::uint64_t count,
+                                      std::uint64_t flags, std::uint64_t fault) noexcept {
+    if (code.size() < 2) return {};
+    std::uint64_t width = 0;
+    if (code[0] == 0xf3 && code[1] == 0xaa) {
+        width = 1;
+    } else if (code[0] == 0xf3 && code[1] == 0xab) {
+        width = 4;
+    } else if (code.size() >= 3 && code[2] == 0xab) {
+        if ((code[0] == 0x66 && code[1] == 0xf3) || (code[0] == 0xf3 && code[1] == 0x66)) width = 2;
+        if (code[0] == 0xf3 && code[1] == 0x48) width = 8;
+    }
+    if (width == 0 || count == 0 || count > UINT64_MAX / width || fault < destination || fault - destination >= width) {
+        return {};
+    }
+
+    constexpr std::uint64_t DirectionFlag = 0x400;
+    const auto size  = count * width;
+    const auto prior = (flags & DirectionFlag) != 0 ? size - width : 0;
+    if (prior > destination) return {};
+    const auto begin = destination - prior;
+    if (size > UINT64_MAX - begin) return {};
+    return {begin, size};
 }
 
 template <typename Replayable, typename Backing>

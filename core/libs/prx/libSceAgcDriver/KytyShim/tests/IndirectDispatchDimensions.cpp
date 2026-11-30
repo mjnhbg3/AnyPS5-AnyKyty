@@ -56,10 +56,10 @@ constexpr std::array CounterShader {
 struct GpuWritesCleanup {
 	BufferCache& cache;
 	uint64_t args;
-	uint64_t output;
+	uint64_t output = 0;
 	~GpuWritesCleanup() {
 		IndirectDispatchTestAccess::DiscardGpuWrites(cache, args, Page);
-		IndirectDispatchTestAccess::DiscardGpuWrites(cache, output, Page);
+		if (output != 0) IndirectDispatchTestAccess::DiscardGpuWrites(cache, output, Page);
 	}
 };
 
@@ -118,6 +118,49 @@ uint32_t ReadCounter(BufferCache& cache, uint64_t address) {
 	Require(Libs::LibKernel::Memory::TryReadBacking(address, &value, sizeof(value)),
 	        "could not read the output counter");
 	return value;
+}
+
+void ProbeBulkClearReadback(GraphicContext& graphics) {
+	constexpr uint32_t GpuValue = 0x1234abcd;
+	constexpr uint64_t GpuBytes = 7 * sizeof(GpuValue);
+	constexpr std::array<uint32_t, 2> cleared {};
+	constexpr std::array expected {
+	    Sentinel, 0u, 0u, GpuValue, GpuValue, GpuValue, GpuValue, GpuValue, Sentinel,
+	};
+	void* guest = nullptr;
+	Require(sceKernelMapFlexibleMemory(&guest, Page, 0x03, 0) == 0 && guest != nullptr,
+	        "could not map synthetic bulk-clear memory");
+	const auto address = reinterpret_cast<uint64_t>(guest);
+	const auto target = address + sizeof(GpuValue);
+	std::array<uint32_t, expected.size()> initial;
+	initial.fill(Sentinel);
+	Libs::LibKernel::Memory::WriteBacking(address, initial.data(), sizeof(initial));
+	{
+		RenderContext renderer(graphics);
+		renderer.InitializeGpu(nullptr);
+		CommandProcessor processor(renderer, 0);
+		processor.Reset();
+		auto& scheduler = renderer.GetCommandScheduler();
+		scheduler.Begin(processor.GetCtx(), processor.GetUcfg(), processor.GetShCtx());
+		auto& cache = renderer.GetBufferCache();
+		Require(renderer.MapMemory(address, Page), "could not register synthetic bulk-clear memory");
+		GpuWritesCleanup cleanup {cache, address};
+		const auto [buffer, offset] = cache.ObtainRange(target, GpuBytes, true);
+		buffer->Fill(offset, GpuBytes, GpuValue);
+		(void)cache.CommitWriteTicks();
+		Complete(scheduler);
+		std::array<uint32_t, expected.size()> observed {};
+		Require(cache.HasGpuDirtyBytes(target, GpuBytes) &&
+		        Libs::LibKernel::Memory::TryReadBacking(address, observed.data(), sizeof(observed)) &&
+		        observed == initial, "GPU fill was not isolated from the guest backing");
+		const auto previous = BufferCache::ExchangeReadbackBulkStore({target, sizeof(cleared)});
+		cache.ReadMemory(target, 1, true, true);
+		(void)BufferCache::ExchangeReadbackBulkStore(previous);
+		Libs::LibKernel::Memory::WriteBacking(target, cleared.data(), sizeof(cleared));
+		Require(Libs::LibKernel::Memory::TryReadBacking(address, observed.data(), sizeof(observed)) &&
+		        observed == expected, "bulk clear did not preserve GPU bytes and neighboring canaries");
+	}
+	Require(sceKernelMunmap(address, Page) == 0, "could not unmap synthetic bulk-clear memory");
 }
 
 void Probe(GraphicContext& graphics) {
@@ -211,7 +254,8 @@ void Probe(GraphicContext& graphics) {
 
 }
 
-extern "C" int RunKytyIndirectDispatchDimensionsTest() {
+extern "C" int RunKytyIndirectDispatchDimensionsTest(bool bulk_clear) {
+	const char* name = bulk_clear ? "kyty_shim_bulk_clear_readback" : "kyty_shim_indirect_dispatch_dimensions";
 	try {
 		Common::InitializeThreads();
 		Config::Initialize();
@@ -219,16 +263,17 @@ extern "C" int RunKytyIndirectDispatchDimensionsTest() {
 		KytyShimTests::TestVulkanDevice gpu;
 		if (const auto* unavailable = gpu.Initialize(false, true, false, false, GpuBreadcrumbs::PerOperation())) {
 			const bool required = std::getenv("ANYPS5_REQUIRE_VULKAN") != nullptr;
-			std::fprintf(stderr, "kyty_shim_indirect_dispatch_dimensions: %s, no usable Vulkan device (%s)\n",
-			             required ? "FAILED" : "skipped", unavailable);
+			std::fprintf(stderr, "%s: %s, no usable Vulkan device (%s)\n",
+			             name, required ? "FAILED" : "skipped", unavailable);
 			return required ? 1 : 77;
 		}
 		Require(gpu.graphics.CreateAllocator(), "could not create the Vulkan allocator");
-		Probe(gpu.graphics);
-		std::printf("kyty_shim_indirect_dispatch_dimensions: ok\n");
+		if (bulk_clear) ProbeBulkClearReadback(gpu.graphics);
+		else Probe(gpu.graphics);
+		std::printf("%s: ok\n", name);
 		return 0;
 	} catch (const std::exception& error) {
-		std::fprintf(stderr, "kyty_shim_indirect_dispatch_dimensions: FAILED: %s\n", error.what());
+		std::fprintf(stderr, "%s: FAILED: %s\n", name, error.what());
 		return 1;
 	}
 }

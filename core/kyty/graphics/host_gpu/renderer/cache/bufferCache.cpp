@@ -136,6 +136,7 @@ struct ReadbackReplay {
 thread_local ReadbackReplay g_readback_replay;
 alignas(8) thread_local std::array<uint8_t, 16> g_readback_load;
 thread_local uint64_t g_replay_trace_id = 0;
+thread_local BufferCache::ReadbackBulkStore g_readback_bulk_store {};
 
 int64_t SteadyNs() {
 	return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch())
@@ -198,6 +199,7 @@ struct BufferCache::ReadbackTrace {
 	uint64_t dirty = 0, shader = 0, immediate = 0;
 	uint64_t decoded_load_bytes = 0;
 	ReadbackCopyBytes copy_bytes;
+	ReadbackBulkStore bulk_store;
 	bool request_dirty = false, unknown_tick = false, pending = false, device_pending = false;
 	bool imported = false, resident = false, async = false;
 	int64_t join = 0, ordered = 0, dispatch_queue = 0, dispatch_work = 0, dispatch_call = 0;
@@ -206,7 +208,8 @@ struct BufferCache::ReadbackTrace {
 
 	ReadbackTrace(uint64_t address, uint64_t size, bool cp, bool fault, bool write)
 	    : address(address), size(size), thread(cp ? "cp" : "other"),
-	      access(fault ? (write ? "write_fault" : "read_fault") : (write ? "invalidate" : "read")) {}
+	      access(fault ? (write ? "write_fault" : "read_fault") : (write ? "invalidate" : "read")),
+	      bulk_store(fault && write ? g_readback_bulk_store : ReadbackBulkStore {}) {}
 
 	~ReadbackTrace() {
 		const auto page = Common::AlignDown(address, TRACKER_PAGE_SIZE);
@@ -218,28 +221,40 @@ struct BufferCache::ReadbackTrace {
 		    "request_dirty={} dirty_bytes={} shader_bytes={} immediate_bytes={} writer_tick={} unknown_tick={} "
 		    "pending={} device_tick={} device_pending={} submitted={} wait_tick={} imported={} resident={} async={} "
 		    "join_ns={} ordered_ns={} dispatch_queue_ns={} dispatch_work_ns={} dispatch_call_ns={} timeline_ns={} "
-		    "fence_ns={} priority_ns={} publish_ns={} release_queue_ns={} release_work_ns={} release_call_ns={} total_ns={}\n",
+		    "fence_ns={} priority_ns={} publish_ns={} release_queue_ns={} release_work_ns={} release_call_ns={} total_ns={} "
+		    "bulk_store_begin={:#x} bulk_store_bytes={} bulk_store_copy_bytes={}\n",
 		    id, thread, access, address, size, page, block, path, decoded_load_bytes,
 		    copy_bytes.requested + copy_bytes.read_ahead + copy_bytes.followers, copy_bytes.requested,
 		    copy_bytes.read_ahead, copy_bytes.followers, request_dirty, dirty, shader, immediate,
 		    writer_tick, unknown_tick, pending, device_tick, device_pending, submitted, wait_tick, imported, resident,
 		    async, join, ordered, dispatch_queue, dispatch_work, dispatch_call, timeline, fence, priority, publish,
-		    release_queue, release_work, release_call, total).c_str(), stderr);
+		    release_queue, release_work, release_call, total, bulk_store.begin, bulk_store.size,
+		    copy_bytes.bulk_store).c_str(), stderr);
 	}
 };
 
+BufferCache::ReadbackBulkStore BufferCache::ExchangeReadbackBulkStore(ReadbackBulkStore store) noexcept {
+	if (store.size > UINT64_MAX - store.begin) store = {};
+	return std::exchange(g_readback_bulk_store, store);
+}
+
 void BufferCache::AccumulateReadbackCopies(ReadbackCopyBytes& bytes, uint64_t address, uint64_t size,
                                            uint64_t decoded_load_bytes, std::span<const vk::BufferCopy> copies,
-                                           bool follower) const {
+                                           bool follower, ReadbackBulkStore bulk_store) const {
 	const auto requested_begin = Common::AlignDown(address, TRACKER_PAGE_SIZE);
 	const auto requested_end = Common::AlignUp(address + std::max(size, decoded_load_bytes), TRACKER_PAGE_SIZE);
 	for (const auto& copy: copies) {
+		const auto guest = m_storage->GuestAddress(copy.srcOffset);
+		const auto copy_end = copy.size > UINT64_MAX - guest ? UINT64_MAX : guest + copy.size;
+		if (bulk_store.size != 0) {
+			const auto bulk_begin = std::max(guest, bulk_store.begin);
+			const auto bulk_end = std::min(copy_end, bulk_store.begin + bulk_store.size);
+			if (bulk_begin < bulk_end) bytes.bulk_store += bulk_end - bulk_begin;
+		}
 		if (follower) {
 			bytes.followers += copy.size;
 			continue;
 		}
-		const auto guest = m_storage->GuestAddress(copy.srcOffset);
-		const auto copy_end = copy.size > UINT64_MAX - guest ? UINT64_MAX : guest + copy.size;
 		const auto overlap_begin = std::max(guest, requested_begin);
 		const auto overlap_end = std::min(copy_end, requested_end);
 		const auto requested = overlap_begin < overlap_end ? overlap_end - overlap_begin : 0;
@@ -314,7 +329,7 @@ bool BufferCache::DownloadMemory(uint64_t vaddr, uint64_t size, ReadbackTrace* t
 		if (DownloadOnReadbackQueue(copies, total_size)) {
 			if (trace) {
 				AccumulateReadbackCopies(trace->copy_bytes, trace->address, trace->size,
-				                         trace->decoded_load_bytes, copies, false);
+				                         trace->decoded_load_bytes, copies, false, trace->bulk_store);
 				trace->path = "gpu_copy_queue";
 			}
 			return true;
@@ -342,7 +357,7 @@ bool BufferCache::DownloadMemory(uint64_t vaddr, uint64_t size, ReadbackTrace* t
 	                  static_cast<uint32_t>(copies.size()), copies.data());
 	if (trace) {
 		AccumulateReadbackCopies(trace->copy_bytes, trace->address, trace->size,
-		                         trace->decoded_load_bytes, copies, false);
+		                         trace->decoded_load_bytes, copies, false, trace->bulk_store);
 		if constexpr (!async) trace->path = "gpu_main_queue";
 	}
 
@@ -931,9 +946,11 @@ void BufferCache::ReadMemoryAsyncTimed(uint64_t vaddr, uint64_t size, bool is_wr
 		                           guest_read && !command_processor)) {
 			if (trace) {
 				trace->path = "copy_queue";
-				AccumulateReadbackCopies(trace->copy_bytes, vaddr, size, load_size, queue_read.copies, false);
+				AccumulateReadbackCopies(trace->copy_bytes, vaddr, size, load_size, queue_read.copies, false,
+				                         trace->bulk_store);
 				for (const auto& follower: queue_read.followers) {
-					AccumulateReadbackCopies(trace->copy_bytes, vaddr, size, load_size, follower.copies, true);
+					AccumulateReadbackCopies(trace->copy_bytes, vaddr, size, load_size, follower.copies, true,
+					                         trace->bulk_store);
 				}
 			}
 			tick = queue_read.recorded;

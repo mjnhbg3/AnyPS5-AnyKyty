@@ -191,6 +191,11 @@ public:
 	[[nodiscard]] bool IsRegionTrackedGpuModified(uint64_t vaddr, uint64_t size);
 	[[nodiscard]] bool NeverGpuWritten(uint64_t vaddr, uint64_t size) const noexcept;
 	[[nodiscard]] bool NoGpuBytesNow(uint64_t vaddr, uint64_t size) const noexcept;
+	struct ReadbackBulkStore {
+		uint64_t begin;
+		uint64_t size;
+	};
+	static ReadbackBulkStore ExchangeReadbackBulkStore(ReadbackBulkStore store) noexcept;
 	static void NoteReplayedRead();
 	static void AllowReplayAfterReadback(uint8_t load_size) noexcept;
 	static bool TakeReplayAfterReadback(uint64_t* begin, uint64_t* end, const uint8_t** copied) noexcept;
@@ -365,10 +370,11 @@ private:
 		uint64_t requested = 0;
 		uint64_t read_ahead = 0;
 		uint64_t followers = 0;
+		uint64_t bulk_store = 0;
 	};
 	void AccumulateReadbackCopies(ReadbackCopyBytes& bytes, uint64_t address, uint64_t size,
 	                              uint64_t decoded_load_bytes, std::span<const vk::BufferCopy> copies,
-	                              bool follower) const;
+	                              bool follower, ReadbackBulkStore bulk_store = {0, 0}) const;
 	void RecordReadbackTraceState(ReadbackTrace& trace, uint64_t address, uint64_t size);
 	template <bool async>
 	[[nodiscard]] bool DownloadMemory(uint64_t vaddr, uint64_t size, ReadbackTrace* trace = nullptr);

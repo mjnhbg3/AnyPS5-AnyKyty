@@ -4,6 +4,7 @@
 #include "common/debugCounters.h"
 #include "common/guardedCopy.h"
 #include "graphics/guest_gpu/graphicsRun.h"
+#include "graphics/host_gpu/renderer/cache/bufferCache.h"
 #include "graphics/host_gpu/pageManager.h"
 #include "graphics/shader/recompiler/ir/passes/SrtWalker.h"
 #include "kernel/memory.h"
@@ -13,6 +14,7 @@
 #include "prx/libSceAgcDriver/KytyShim/src/FaultReplay.hpp"
 
 #include <atomic>
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -70,6 +72,43 @@ bool             g_trap_installed = false;
 bool SwitchOn(const char* name) {
     const char* value = std::getenv(name);
     return value == nullptr || value[0] != '0';
+}
+
+bool TraceBulkStores() {
+    static const bool enabled = [] {
+        const char* value = std::getenv("KYTY_READBACK_TRACE");
+        const bool on = value && value[0] == '1' && value[1] == '\0';
+#ifndef _WIN32
+        if (on) {
+            std::uint8_t source = 0;
+            std::uint8_t destination = 0;
+            Common::GuardedCopy(&destination, &source, sizeof(source));
+        }
+#endif
+        return on;
+    }();
+    return enabled;
+}
+
+bool HandleGpuFault(FaultContext& context, GpuAccess access, std::uint64_t address, std::uint64_t rip) {
+    namespace Memory = Libs::LibKernel::Memory;
+    if (access != GpuAccess::Write || !TraceBulkStores()) return Memory::HandleGpuFault(access, address);
+
+    std::uint8_t code[3] {};
+    const int saved_errno = errno;
+    const auto bytes = FaultReplay::ReadBulkStoreInstruction(code, [&](std::size_t index, std::uint8_t& byte) {
+        if (rip > UINT64_MAX - index) return false;
+        return Common::GuardedCopy(&byte, reinterpret_cast<const void*>(rip + index), 1) == 0;
+    });
+    errno = saved_errno;
+    const auto range = FaultReplay::DecodeBulkStore({code, bytes},
+                                                   *FaultReplay::Register(context, 7),
+                                                   *FaultReplay::Register(context, 1), FaultReplay::Flags(context), address);
+    using BufferCache = Libs::Graphics::BufferCache;
+    const auto previous = BufferCache::ExchangeReadbackBulkStore({range.begin, range.size});
+    const bool handled = Memory::HandleGpuFault(access, address);
+    BufferCache::ExchangeReadbackBulkStore(previous);
+    return handled;
 }
 
 bool ReplayReady() {
@@ -168,7 +207,7 @@ bool ResolveFault(FaultContext& context, GpuAccess access, std::uint64_t address
     const auto load_size = ready ? FaultReplay::PlainLoadSize(reinterpret_cast<const std::uint8_t*>(rip)) : 0;
     const bool after = ready && (load_size != 0 || !Libs::Graphics::GuestGpu::IsCommandProcessorThread());
     if (after) Memory::AllowReplayAfterReadback(load_size);
-    if (Memory::HandleGpuFault(access, address)) {
+    if (HandleGpuFault(context, access, address, rip)) {
         Common::DebugCounters::Add(Common::DebugCounters::Counter::GpuFaults);
         if (after) FinishReplayAfterReadback(context, address);
         return true;
@@ -201,6 +240,7 @@ bool HandleHostFault(void* exceptionPointers) {
 }
 
 void InstallFaultChain() {
+    TraceBulkStores();
     GuestArena::GuestArenaSetHostWritePreparer_nid_no_patch(&PrepareHostWrite);
     GuestArena::GuestArenaSetGpuFaultHandler_nid_no_patch(&HandleHostFault);
     g_single_step_ready.store(true, std::memory_order_release);
@@ -219,6 +259,7 @@ bool HandleHostFault(int signal, siginfo_t* info, void* native) {
 }
 
 void InstallFaultChain() {
+    TraceBulkStores();
     if (!g_trap_installed) {
         struct sigaction action {};
         action.sa_sigaction = &OnTrap;
