@@ -196,6 +196,8 @@ struct BufferCache::ReadbackTrace {
 	const char* path = "clean";
 	uint64_t writer_tick = 0, device_tick = 0, submitted = 0, wait_tick = 0;
 	uint64_t dirty = 0, shader = 0, immediate = 0;
+	uint64_t decoded_load_bytes = 0;
+	ReadbackCopyBytes copy_bytes;
 	bool request_dirty = false, unknown_tick = false, pending = false, device_pending = false;
 	bool imported = false, resident = false, async = false;
 	int64_t join = 0, ordered = 0, dispatch_queue = 0, dispatch_work = 0, dispatch_call = 0;
@@ -211,16 +213,40 @@ struct BufferCache::ReadbackTrace {
 		const auto block = Common::AlignDown(address, CommandBlocks::BlockSize);
 		std::fputs(fmt::format(
 		    "[kyty-readback-detail] id={} thread={} access={} addr={:#x} size={} page={:#x} block={:#x} path={} "
+		    "decoded_load_bytes={} copy_bytes={} requested_page_copy_bytes={} read_ahead_copy_bytes={} "
+		    "follower_copy_bytes={} "
 		    "request_dirty={} dirty_bytes={} shader_bytes={} immediate_bytes={} writer_tick={} unknown_tick={} "
 		    "pending={} device_tick={} device_pending={} submitted={} wait_tick={} imported={} resident={} async={} "
 		    "join_ns={} ordered_ns={} dispatch_queue_ns={} dispatch_work_ns={} dispatch_call_ns={} timeline_ns={} "
 		    "fence_ns={} priority_ns={} publish_ns={} release_queue_ns={} release_work_ns={} release_call_ns={} total_ns={}\n",
-		    id, thread, access, address, size, page, block, path, request_dirty, dirty, shader, immediate,
+		    id, thread, access, address, size, page, block, path, decoded_load_bytes,
+		    copy_bytes.requested + copy_bytes.read_ahead + copy_bytes.followers, copy_bytes.requested,
+		    copy_bytes.read_ahead, copy_bytes.followers, request_dirty, dirty, shader, immediate,
 		    writer_tick, unknown_tick, pending, device_tick, device_pending, submitted, wait_tick, imported, resident,
 		    async, join, ordered, dispatch_queue, dispatch_work, dispatch_call, timeline, fence, priority, publish,
 		    release_queue, release_work, release_call, total).c_str(), stderr);
 	}
 };
+
+void BufferCache::AccumulateReadbackCopies(ReadbackCopyBytes& bytes, uint64_t address, uint64_t size,
+                                           uint64_t decoded_load_bytes, std::span<const vk::BufferCopy> copies,
+                                           bool follower) const {
+	const auto requested_begin = Common::AlignDown(address, TRACKER_PAGE_SIZE);
+	const auto requested_end = Common::AlignUp(address + std::max(size, decoded_load_bytes), TRACKER_PAGE_SIZE);
+	for (const auto& copy: copies) {
+		if (follower) {
+			bytes.followers += copy.size;
+			continue;
+		}
+		const auto guest = m_storage->GuestAddress(copy.srcOffset);
+		const auto copy_end = copy.size > UINT64_MAX - guest ? UINT64_MAX : guest + copy.size;
+		const auto overlap_begin = std::max(guest, requested_begin);
+		const auto overlap_end = std::min(copy_end, requested_end);
+		const auto requested = overlap_begin < overlap_end ? overlap_end - overlap_begin : 0;
+		bytes.requested += requested;
+		bytes.read_ahead += copy.size - requested;
+	}
+}
 
 void BufferCache::CollectDownloadCopies(uint64_t vaddr, uint64_t size, std::vector<vk::BufferCopy>& copies,
                                         uint64_t& total_size) {
@@ -249,7 +275,7 @@ void BufferCache::CollectDownloadCopies(uint64_t vaddr, uint64_t size, std::vect
 }
 
 template <bool async>
-bool BufferCache::DownloadMemory(uint64_t vaddr, uint64_t size) {
+bool BufferCache::DownloadMemory(uint64_t vaddr, uint64_t size, ReadbackTrace* trace) {
 	KYTY_FRAME_STAGE(Readback);
 	const auto&                 buffer = *m_storage;
 	std::vector<vk::BufferCopy> copies;
@@ -285,6 +311,10 @@ bool BufferCache::DownloadMemory(uint64_t vaddr, uint64_t size) {
 	                       static_cast<uint32_t>(barriers.size()), barriers.data(), 0, nullptr);
 	native.copyBuffer(buffer.Handle(), download.buffer->Handle(),
 	                  static_cast<uint32_t>(copies.size()), copies.data());
+	if (trace) {
+		AccumulateReadbackCopies(trace->copy_bytes, trace->address, trace->size,
+		                         trace->decoded_load_bytes, copies, false);
+	}
 
 	auto after          = before;
 	after.srcAccessMask = vk::AccessFlagBits::eTransferWrite;
@@ -802,6 +832,8 @@ void BufferCache::ReadMemoryAsyncTimed(uint64_t vaddr, uint64_t size, bool is_wr
 		stats.cp_not_waited.fetch_add(skipped, std::memory_order_relaxed);
 	}
 	const bool page_fault = guest_fault && size == 1;
+	const auto load_size = page_fault && !is_write ? g_readback_replay.load_size : 0;
+	if (trace) trace->decoded_load_bytes = load_size;
 	if (page_fault && !command_processor) {
 		const auto page = Common::AlignDown(vaddr, TRACKER_PAGE_SIZE);
 		bool joined = false;
@@ -822,7 +854,6 @@ void BufferCache::ReadMemoryAsyncTimed(uint64_t vaddr, uint64_t size, bool is_wr
 			return;
 		}
 	}
-	const auto load_size = page_fault && !is_write ? g_readback_replay.load_size : 0;
 	bool capture_load = false;
 	auto&      split          = g_readback_stats;
 	const auto dispatch_start = SteadyNs();
@@ -877,11 +908,17 @@ void BufferCache::ReadMemoryAsyncTimed(uint64_t vaddr, uint64_t size, bool is_wr
 		if (tick == 0 &&
 		    StartReadbackQueueRead(vaddr, read_size, pages_begin, pages_end, queue_read,
 		                           guest_read && !command_processor)) {
-			if (trace) trace->path = "copy_queue";
+			if (trace) {
+				trace->path = "copy_queue";
+				AccumulateReadbackCopies(trace->copy_bytes, vaddr, size, load_size, queue_read.copies, false);
+				for (const auto& follower: queue_read.followers) {
+					AccumulateReadbackCopies(trace->copy_bytes, vaddr, size, load_size, follower.copies, true);
+				}
+			}
 			tick = queue_read.recorded;
 			capture_load = (load_size == 4 || load_size == 8) && load_size <= pages_end - vaddr &&
 			               !m_texture_cache.IsRegionGpuModified(vaddr, load_size);
-		} else if (DownloadMemory<true>(vaddr, read_size)) {
+		} else if (DownloadMemory<true>(vaddr, read_size, trace.get())) {
 			if (trace) trace->path = "main_queue";
 			const auto recorded = m_scheduler.CurrentTick();
 			m_inflight_readbacks.push_back({pages_begin, pages_end, recorded});

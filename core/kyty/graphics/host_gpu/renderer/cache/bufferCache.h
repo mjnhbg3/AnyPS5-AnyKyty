@@ -360,8 +360,17 @@ private:
 	void RecordUpload(std::span<const vk::BufferCopy> copies, vk::Buffer source);
 	void SynchronizeRanges(std::span<const std::pair<uint64_t, uint64_t>> ranges);
 	[[nodiscard]] bool SynchronizeRangeFromImage(uint64_t vaddr, uint64_t size);
+	struct ReadbackTrace;
+	struct ReadbackCopyBytes {
+		uint64_t requested = 0;
+		uint64_t read_ahead = 0;
+		uint64_t followers = 0;
+	};
+	void AccumulateReadbackCopies(ReadbackCopyBytes& bytes, uint64_t address, uint64_t size,
+	                              uint64_t decoded_load_bytes, std::span<const vk::BufferCopy> copies,
+	                              bool follower) const;
 	template <bool async>
-	[[nodiscard]] bool DownloadMemory(uint64_t vaddr, uint64_t size);
+	[[nodiscard]] bool DownloadMemory(uint64_t vaddr, uint64_t size, ReadbackTrace* trace = nullptr);
 	void               ForgetColorMetadataChecks(uint64_t vaddr, uint64_t size);
 	[[nodiscard]] uint64_t ReadAheadSize(uint64_t vaddr, uint64_t size) const;
 	void ReadMemoryAsync(uint64_t vaddr, uint64_t size, bool is_write, bool guest_fault);
@@ -380,7 +389,6 @@ private:
 	void CollectDownloadCopies(uint64_t vaddr, uint64_t size, std::vector<vk::BufferCopy>& copies,
 	                           uint64_t& total_size);
 	struct ReadbackQueueRead;
-	struct ReadbackTrace;
 	[[nodiscard]] bool StartReadbackQueueRead(uint64_t vaddr, uint64_t size, uint64_t pages_begin,
 	                                          uint64_t pages_end, ReadbackQueueRead& read, bool followers);
 	struct GuestReadPage {

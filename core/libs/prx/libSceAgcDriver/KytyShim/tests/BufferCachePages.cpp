@@ -13,6 +13,26 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <span>
+
+namespace Libs::Graphics {
+
+struct BufferCacheTestAccess {
+	static vk::BufferCopy Copy(BufferCache& cache, uint64_t address, uint64_t size) {
+		return {cache.m_storage->Offset(address), 0, size};
+	}
+
+	static std::array<uint64_t, 3> Count(BufferCache& cache, uint64_t address, uint64_t size,
+	                                     uint64_t decoded_load_bytes, std::span<const vk::BufferCopy> primary,
+	                                     std::span<const vk::BufferCopy> followers) {
+		BufferCache::ReadbackCopyBytes bytes;
+		cache.AccumulateReadbackCopies(bytes, address, size, decoded_load_bytes, primary, false);
+		cache.AccumulateReadbackCopies(bytes, address, size, decoded_load_bytes, followers, true);
+		return {bytes.requested, bytes.read_ahead, bytes.followers};
+	}
+};
+
+}
 
 namespace {
 
@@ -26,6 +46,39 @@ constexpr uint32_t GameValue = 0x600dcafe;
 
 uint64_t BlockAt(uint64_t address, uint32_t index) {
 	return (address + Block - 1) / Block * Block + uint64_t {index} * Block;
+}
+
+const char* CheckReadbackCopyAttribution(BufferCache& buffers, uint64_t block) {
+	const auto fault = block + Page - 4;
+	const std::array<vk::BufferCopy, 3> primary {{
+	    BufferCacheTestAccess::Copy(buffers, block + Page - 64, 64),
+	    BufferCacheTestAccess::Copy(buffers, block + Page, 64),
+	    BufferCacheTestAccess::Copy(buffers, block + 2 * Page, 17),
+	}};
+	const std::array<vk::BufferCopy, 1> followers {{
+	    BufferCacheTestAccess::Copy(buffers, block + 3 * Page, 31),
+	}};
+	if (BufferCacheTestAccess::Count(buffers, fault, 1, 8, primary, followers) !=
+	    std::array<uint64_t, 3> {128, 17, 31}) {
+		return "a cross-page decoded load did not count both pages as requested";
+	}
+	if (BufferCacheTestAccess::Count(buffers, fault, 1, 0, primary, followers) !=
+	    std::array<uint64_t, 3> {64, 81, 31}) {
+		return "a page without a decoded load width did not count adjacent pages as read-ahead";
+	}
+	const std::array<vk::BufferCopy, 2> unaligned {{
+	    BufferCacheTestAccess::Copy(buffers, block + 4 * Page, 7),
+	    BufferCacheTestAccess::Copy(buffers, block + 4 * Page + 64, 7),
+	}};
+	if (BufferCacheTestAccess::Count(buffers, block + 4 * Page, 7, 0, unaligned, {}) !=
+	    std::array<uint64_t, 3> {14, 0, 0}) {
+		return "unaligned copies counted staging padding instead of payload bytes";
+	}
+	if (BufferCacheTestAccess::Count(buffers, fault, 1, 8, {}, {}) !=
+	    std::array<uint64_t, 3> {0, 0, 0}) {
+		return "a request without a new copy counted transferred bytes";
+	}
+	return nullptr;
 }
 
 const char* CheckGpuPageLeftByWriteAround(BufferCache& buffers, uint64_t block) {
@@ -101,6 +154,9 @@ int CheckBufferCachePages(Libs::Graphics::GraphicContext& graphics, uint64_t add
 	const auto first = BlockAt(address, 0);
 	(void)buffers.ObtainRange(first, Block, false, false);
 	int failures = Report(buffers.IsRegionCpuDirty(first, Block) ? "a buffer read did not leave its pages clean" : nullptr);
+	if (failures == 0) {
+		failures += Report(CheckReadbackCopyAttribution(buffers, first));
+	}
 	if (failures == 0) {
 		failures += Report(CheckGpuPageLeftByWriteAround(buffers, first));
 	}
