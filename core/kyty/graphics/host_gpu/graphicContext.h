@@ -23,6 +23,10 @@ inline constexpr uint32_t VULKAN_TARGET_API_VERSION = VK_API_VERSION_1_3;
 	return vendor == 0x1002u && device == 0x73bfu && driver == vk::DriverId::eAmdProprietary;
 }
 
+[[nodiscard]] constexpr bool KnownMergedHullFailure(vk::DriverId driver, uint32_t subgroup_size) {
+	return driver == vk::DriverId::eAmdProprietary && subgroup_size == 64u;
+}
+
 struct GraphicContext {
 	vk::Instance                       instance                              = nullptr;
 	vk::DebugUtilsMessengerEXT         debug_messenger                       = nullptr;

@@ -2297,7 +2297,13 @@ bool PipelineCache::ResolveGraphicsPrograms(const HW::Context&    context,
 			        "draw or dispatch skipped: its shader stage could not be prepared",
 			        "PipelineCache::ResolveGraphicsPrograms", vertex_params[1].hash,
 			        vertex_regs.ls_regs.data_addr, ahead != nullptr,
-			        [&] { ShaderRecompiler::RequireMergedHullLimits(tess, limits); })) {
+			        [&] {
+				if (KnownMergedHullFailure(m_graphics.driver_id, m_graphics.subgroup_size)) {
+					EXIT("merged hull draws are unsupported on the AMD proprietary driver with "
+					     "a 64-lane host subgroup\n");
+				}
+				ShaderRecompiler::RequireMergedHullLimits(tess, limits);
+			        })) {
 				return skip_tessellation();
 			}
 		}

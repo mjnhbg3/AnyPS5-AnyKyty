@@ -1,6 +1,7 @@
 #include "common/assert.h"
 #include "common/stringUtils.h"
 #include "graphics/guest_gpu/hardwareContext.h"
+#include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
 #include "graphics/shader/recompiler/ShaderRecompiler.h"
 #include "graphics/shader/recompiler/Tessellation.h"
@@ -27,6 +28,12 @@ using namespace Libs::Graphics;
 namespace Recompiler = Libs::Graphics::ShaderRecompiler;
 using Attribute      = Recompiler::IR::TessellationAttribute;
 using Opcode         = Recompiler::IR::ValueOpcode;
+
+static_assert(KnownMergedHullFailure(vk::DriverId::eAmdProprietary, 64u));
+static_assert(!KnownMergedHullFailure(vk::DriverId::eAmdProprietary, 32u));
+static_assert(!KnownMergedHullFailure(vk::DriverId::eMesaRadv, 64u));
+static_assert(!KnownMergedHullFailure(vk::DriverId::eNvidiaProprietary, 64u));
+static_assert(!KnownMergedHullFailure(vk::DriverId::eIntelProprietaryWindows, 64u));
 
 constexpr uint32_t SetExecAll        = 0xbefe04c1u;
 constexpr uint32_t Barrier           = 0xbf8a0000u;
@@ -1046,6 +1053,19 @@ int DrawMergedHull() {
 	if (!physical)
 		return NoDevice(filter.empty() ? "no device with tessellation and dynamic rendering" :
 		                                 "no matching device with tessellation and dynamic rendering");
+	vk::StructureChain<vk::PhysicalDeviceProperties2, vk::PhysicalDeviceVulkan11Properties,
+	                   vk::PhysicalDeviceDriverProperties> properties;
+	auto& [properties2, properties11, driver] = properties;
+	physical.getProperties2(&properties2);
+	const auto name = std::string(properties2.properties.deviceName.data()) + " (" +
+	                  driver.driverName.data() + ", " + driver.driverInfo.data() + ")";
+	std::fprintf(stderr, "kyty_shim_merged_hull_draw: selected Vulkan device %s\n", name.c_str());
+	if (KnownMergedHullFailure(driver.driverID, properties11.subgroupSize)) {
+		std::printf("kyty_shim_merged_hull_draw: skipped, merged hull is unsupported on the AMD "
+		            "proprietary driver with a 64-lane host subgroup\n");
+		instance.destroy();
+		return 77;
+	}
 
 	const float               priority = 1.0f;
 	vk::DeviceQueueCreateInfo queue_info;
@@ -1062,13 +1082,6 @@ int DrawMergedHull() {
 	device_info.queueCreateInfoCount = 1;
 	device_info.pQueueCreateInfos    = &queue_info;
 	const auto        device = Checked(physical.createDevice(device_info), "device creation");
-	vk::PhysicalDeviceDriverProperties driver;
-	vk::PhysicalDeviceProperties2      properties;
-	properties.pNext = &driver;
-	physical.getProperties2(&properties);
-	const auto name = std::string(properties.properties.deviceName.data()) + " (" +
-	                  driver.driverName.data() + ", " + driver.driverInfo.data() + ")";
-	std::fprintf(stderr, "kyty_shim_merged_hull_draw: selected Vulkan device %s\n", name.c_str());
 	dispatch.init(device);
 	const auto queue = device.getQueue(family, 0);
 
