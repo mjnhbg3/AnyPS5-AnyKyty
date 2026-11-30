@@ -93,6 +93,12 @@ bool DirectMemoryCommitGuestFile_nid_no_patch(void* addr, std::size_t len, std::
 void DirectMemoryEnableWindowsSparseShadow_nid_no_patch() noexcept;
 bool ResolveWindowsSparseDirectBacking_nid_no_patch(const std::uint8_t* host, std::size_t bytes,
                                                     std::uint64_t* offset, void** file, std::uint64_t* owner);
+bool ValidateWindowsSparseDirectBacking_nid_no_patch(const std::uint8_t* host, std::size_t bytes,
+                                                      std::uint64_t expectedOffset, std::uint64_t expectedOwner);
+bool AcquireWindowsSparseDirectBackingAlias_nid_no_patch(const std::uint8_t* host, std::size_t bytes,
+                                                          std::uint64_t expectedOffset, std::uint64_t expectedOwner,
+                                                          std::size_t alignment, void** alias);
+bool ReleaseWindowsSparseDirectBackingAlias_nid_no_patch(void* alias);
 #endif
 }
 #endif

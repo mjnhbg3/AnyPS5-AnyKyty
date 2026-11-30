@@ -6,6 +6,7 @@
 #include "prx/libc/include/GuestWriteWatch.hpp"
 #include <algorithm>
 #include <atomic>
+#include <bit>
 #include <cerrno>
 #include <iterator>
 #include <map>
@@ -3125,6 +3126,30 @@ void DirectMemoryEnableWindowsSparseShadow_nid_no_patch() noexcept {
     g_windowsSparseShadowEnabled.store(true, std::memory_order_release);
 }
 
+static std::optional<GuestView::DirectView> FindWindowsSparseDirectBacking(const GuestView& view, const std::uint8_t* host,
+                                                                          std::size_t bytes) {
+    if (host == nullptr || bytes == 0 || !view.enabled.load(std::memory_order_acquire)) return std::nullopt;
+    const auto start = reinterpret_cast<std::uintptr_t>(host);
+    const auto base = reinterpret_cast<std::uintptr_t>(DirectViewAddress(0));
+    const auto directBytes = view.viewBytes - view.guestBytes;
+    if (start < base || start - base >= directBytes || bytes > directBytes - (start - base)) return std::nullopt;
+
+    auto entry = view.directViews.upper_bound(start);
+    if (entry == view.directViews.begin()) return std::nullopt;
+    --entry;
+    if (start >= entry->second.end || entry->second.file == nullptr || entry->second.owner == 0) return std::nullopt;
+    auto backing = entry->second;
+    backing.offset += start - entry->first;
+    const auto end = start + bytes;
+    for (auto cursor = start; cursor < end; ++entry) {
+        if (entry == view.directViews.end() || entry->first > cursor || entry->second.end <= cursor || !entry->second.queryable ||
+            entry->second.section != backing.section || entry->second.file != backing.file || entry->second.owner != backing.owner ||
+            entry->second.offset + cursor - entry->first != backing.offset + cursor - start) return std::nullopt;
+        cursor = entry->second.end;
+    }
+    return backing;
+}
+
 bool ResolveWindowsSparseDirectBacking_nid_no_patch(const std::uint8_t* host, std::size_t bytes,
                                                     std::uint64_t* offset, void** file, std::uint64_t* owner) {
     if (offset == nullptr || file == nullptr || owner == nullptr) return false;
@@ -3132,33 +3157,79 @@ bool ResolveWindowsSparseDirectBacking_nid_no_patch(const std::uint8_t* host, st
     *file = nullptr;
     *owner = 0;
     auto& view = View();
-    if (host == nullptr || bytes == 0 || !view.enabled.load(std::memory_order_acquire)) return false;
-    const auto start = reinterpret_cast<std::uintptr_t>(host);
-    const auto base = reinterpret_cast<std::uintptr_t>(DirectViewAddress(0));
-    const auto directBytes = view.viewBytes - view.guestBytes;
-    if (start < base || start - base >= directBytes || bytes > directBytes - (start - base)) return false;
-
     std::lock_guard lock(view.lock);
-    auto entry = view.directViews.upper_bound(start);
-    if (entry == view.directViews.begin()) return false;
-    --entry;
-    if (start >= entry->second.end || entry->second.file == nullptr || entry->second.owner == 0) return false;
-    const auto backingFile = entry->second.file;
-    const auto backingOwner = entry->second.owner;
-    const auto backingOffset = entry->second.offset + start - entry->first;
-    const auto end = start + bytes;
-    for (auto cursor = start; cursor < end; ++entry) {
-        if (entry == view.directViews.end() || entry->first > cursor || entry->second.end <= cursor || !entry->second.queryable ||
-            entry->second.file != backingFile || entry->second.owner != backingOwner ||
-            entry->second.offset + cursor - entry->first != backingOffset + cursor - start) return false;
-        cursor = entry->second.end;
-    }
+    const auto backing = FindWindowsSparseDirectBacking(view, host, bytes);
+    if (!backing) return false;
     HANDLE duplicate = nullptr;
-    if (!DuplicateHandle(GetCurrentProcess(), backingFile, GetCurrentProcess(), &duplicate, 0, FALSE, DUPLICATE_SAME_ACCESS)) return false;
-    *offset = backingOffset;
+    if (!DuplicateHandle(GetCurrentProcess(), backing->file, GetCurrentProcess(), &duplicate, 0, FALSE, DUPLICATE_SAME_ACCESS)) return false;
+    *offset = backing->offset;
     *file = duplicate;
-    *owner = backingOwner;
+    *owner = backing->owner;
     return true;
+}
+
+bool ValidateWindowsSparseDirectBacking_nid_no_patch(const std::uint8_t* host, std::size_t bytes,
+                                                      std::uint64_t expectedOffset, std::uint64_t expectedOwner) {
+    auto& view = View();
+    std::lock_guard lock(view.lock);
+    const auto backing = FindWindowsSparseDirectBacking(view, host, bytes);
+    return backing && backing->offset == expectedOffset && backing->owner == expectedOwner;
+}
+
+bool AcquireWindowsSparseDirectBackingAlias_nid_no_patch(const std::uint8_t* host, std::size_t bytes,
+                                                          std::uint64_t expectedOffset, std::uint64_t expectedOwner,
+                                                          std::size_t alignment, void** alias) {
+    if (alias == nullptr) return false;
+    *alias = nullptr;
+    if (bytes == 0 || !std::has_single_bit(alignment) || bytes % alignment != 0) return false;
+    SYSTEM_INFO info{};
+    GetSystemInfo(&info);
+    if (expectedOffset % info.dwPageSize != 0 || bytes % info.dwPageSize != 0) return false;
+
+    using AllocateFunction = PVOID(WINAPI*)(HANDLE, PVOID, SIZE_T, ULONG, ULONG, void*, ULONG);
+    using MapFunction = PVOID(WINAPI*)(HANDLE, HANDLE, PVOID, ULONG64, SIZE_T, ULONG, ULONG, void*, ULONG);
+    static const auto module = GetModuleHandleW(L"kernelbase.dll");
+    static const auto allocate = reinterpret_cast<AllocateFunction>(GetProcAddress(module, "VirtualAlloc2"));
+    static const auto map = reinterpret_cast<MapFunction>(GetProcAddress(module, "MapViewOfFile3"));
+    if (allocate == nullptr || map == nullptr) return false;
+
+    const auto process = GetCurrentProcess();
+    HANDLE section = nullptr;
+    {
+        auto& view = View();
+        std::lock_guard lock(view.lock);
+        const auto backing = FindWindowsSparseDirectBacking(view, host, bytes);
+        if (!backing || backing->offset != expectedOffset || backing->owner != expectedOwner) return false;
+        if (!DuplicateHandle(process, backing->section, process, &section, 0, FALSE, DUPLICATE_SAME_ACCESS)) return false;
+    }
+
+    MEM_ADDRESS_REQUIREMENTS requirements{};
+    requirements.Alignment = std::max<std::size_t>(info.dwAllocationGranularity, alignment);
+    MEM_EXTENDED_PARAMETER parameter{};
+    parameter.Type = MemExtendedParameterAddressRequirements;
+    parameter.Pointer = &requirements;
+    auto* placeholder = allocate(process, nullptr, bytes, MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS, &parameter, 1);
+    if (placeholder == nullptr) {
+        CloseHandle(section);
+        return false;
+    }
+    auto* mapping = map(section, process, placeholder, expectedOffset, bytes, MEM_REPLACE_PLACEHOLDER, PAGE_READWRITE, nullptr, 0);
+    CloseHandle(section);
+    if (mapping == nullptr) {
+        VirtualFree(placeholder, 0, MEM_RELEASE);
+        return false;
+    }
+    if (reinterpret_cast<std::uintptr_t>(mapping) % alignment != 0 ||
+        !ValidateWindowsSparseDirectBacking_nid_no_patch(host, bytes, expectedOffset, expectedOwner)) {
+        ReleaseWindowsSparseDirectBackingAlias_nid_no_patch(mapping);
+        return false;
+    }
+    *alias = mapping;
+    return true;
+}
+
+bool ReleaseWindowsSparseDirectBackingAlias_nid_no_patch(void* alias) {
+    return alias == nullptr || UnmapViewOfFile(alias) != FALSE;
 }
 #endif
 #endif

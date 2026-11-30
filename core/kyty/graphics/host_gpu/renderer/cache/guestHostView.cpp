@@ -7,6 +7,9 @@
 #include "graphics/host_gpu/renderer/cache/streamBuffer.h"
 #include "graphics/host_gpu/renderer/commandScheduler.h"
 #include "kernel/memory.h"
+#if defined(_WIN32) && !defined(ANYPS5_KYTY_DLL)
+#include "prx/libkernel/DirectMemory/DirectMemory.hpp"
+#endif
 
 #include <fmt/format.h>
 
@@ -169,6 +172,7 @@ void GuestHostView::HolesIn(uint64_t vaddr, uint64_t size, std::vector<std::pair
 	auto            at   = m_holes.upper_bound(vaddr);
 	if (at != m_holes.begin() && std::prev(at)->second.end > vaddr) --at;
 	for (; at != m_holes.end() && at->first < end; ++at) {
+		if (at->second.deferred) continue;
 		holes.emplace_back(std::max(vaddr, at->first), std::min(end, at->second.end));
 	}
 }
@@ -182,11 +186,15 @@ void GuestHostView::KeepHolesLocked(const std::vector<HoleRun>& holes, uint64_t 
 			into.epoch         = UINT64_MAX;
 		}
 	};
-	if (!holes.empty()) m_holes_version++;
+	if (!holes.empty()) {
+		m_holes_version++;
+		m_generation.fetch_add(1, std::memory_order_release);
+	}
 	for (const auto& run: holes) {
 		if (run.guest >= run.end) continue;
 		auto guest = run.guest;
-		Hole hole {.end = run.end, .host = run.host, .blocks = guest_blocks, .direct_blocks = direct_blocks, .epoch = epoch};
+		Hole hole {.end = run.end, .host = run.host, .blocks = guest_blocks, .direct_blocks = direct_blocks, .epoch = epoch,
+		           .deferred = run.deferred};
 		auto next  = m_holes.lower_bound(guest);
 		if (next != m_holes.end() && next->first == guest) next = m_holes.erase(next);
 		if (next != m_holes.begin()) {
@@ -194,7 +202,7 @@ void GuestHostView::KeepHolesLocked(const std::vector<HoleRun>& holes, uint64_t 
 			const bool same_backing = before->second.host == nullptr
 			                              ? hole.host == nullptr
 			                              : hole.host != nullptr && before->second.host + (guest - before->first) == hole.host;
-			if (before->second.end == guest && same_backing) {
+			if (before->second.end == guest && same_backing && before->second.deferred == hole.deferred) {
 				stamp(hole, before->second);
 				hole.host = before->second.host;
 				guest     = before->first;
@@ -205,7 +213,7 @@ void GuestHostView::KeepHolesLocked(const std::vector<HoleRun>& holes, uint64_t 
 			const bool same_backing = hole.host == nullptr
 			                              ? next->second.host == nullptr
 			                              : next->second.host != nullptr && hole.host + (hole.end - guest) == next->second.host;
-			if (next->first == hole.end && same_backing) {
+			if (next->first == hole.end && same_backing && next->second.deferred == hole.deferred) {
 				stamp(hole, next->second);
 				hole.end = next->second.end;
 				m_holes.erase(next);
@@ -219,7 +227,10 @@ void GuestHostView::DropHolesLocked(uint64_t begin, uint64_t end) {
 	auto at = m_holes.upper_bound(begin);
 	if (at != m_holes.begin() && std::prev(at)->second.end > begin) --at;
 	std::vector<std::pair<uint64_t, Hole>> kept;
-	if (at != m_holes.end() && at->first < end) m_holes_version++;
+	if (at != m_holes.end() && at->first < end) {
+		m_holes_version++;
+		m_generation.fetch_add(1, std::memory_order_release);
+	}
 	while (at != m_holes.end() && at->first < end) {
 		const auto guest = at->first;
 		const auto hole  = at->second;
@@ -228,14 +239,16 @@ void GuestHostView::DropHolesLocked(uint64_t begin, uint64_t end) {
 			                                .host          = hole.host,
 			                                .blocks        = hole.blocks,
 			                                .direct_blocks = hole.direct_blocks,
-			                                .epoch         = hole.epoch});
+			                                .epoch         = hole.epoch,
+			                                .deferred      = hole.deferred});
 		}
 		if (hole.end > end) {
 			kept.emplace_back(end, Hole {.end           = hole.end,
 			                              .host          = hole.host != nullptr ? hole.host + (end - guest) : nullptr,
 			                              .blocks        = hole.blocks,
 			                              .direct_blocks = hole.direct_blocks,
-			                              .epoch         = hole.epoch});
+			                              .epoch         = hole.epoch,
+			                              .deferred      = hole.deferred});
 		}
 		at = m_holes.erase(at);
 	}
@@ -265,10 +278,13 @@ void GuestHostView::Destroy(Imported& import) {
 			ReportImportAudit();
 		}
 	}
+#if defined(_WIN32) && !defined(ANYPS5_KYTY_DLL)
+	if (import.alias != nullptr) (void)ReleaseWindowsSparseDirectBackingAlias_nid_no_patch(import.alias);
+#endif
 	import = {};
 }
 
-bool GuestHostView::ImportPiece(uint8_t* host, uint64_t guest, uint64_t bytes, Imported& import, ImportAudit* audit) {
+bool GuestHostView::ImportPiece(uint8_t* host, uint64_t guest, uint64_t bytes, Backing backing, Imported& import, ImportAudit* audit) {
 	const auto pointer = reinterpret_cast<uintptr_t>(host);
 	auto       first   = pointer;
 	auto       last    = pointer + bytes;
@@ -284,16 +300,26 @@ bool GuestHostView::ImportPiece(uint8_t* host, uint64_t guest, uint64_t bytes, I
 	host += first - pointer;
 	guest += first - pointer;
 	bytes = last - first;
+	if (backing.owner != 0) backing.offset += first - pointer;
+#if defined(_WIN32) && !defined(ANYPS5_KYTY_DLL)
+	if (backing.owner != 0 && !AcquireWindowsSparseDirectBackingAlias_nid_no_patch(host, bytes, backing.offset, backing.owner,
+	                                                                             m_alignment, &import.alias)) {
+		Refuse(guest, bytes, "the sparse direct backing could not be retained");
+		return false;
+	}
+#endif
+	void* const memory_host = import.alias != nullptr ? import.alias : host;
 	const auto                         device = m_graphics.device;
 	vk::MemoryHostPointerPropertiesEXT properties {};
-	if (device.getMemoryHostPointerPropertiesEXT(ImportHandle, host, &properties) != vk::Result::eSuccess) {
+	if (device.getMemoryHostPointerPropertiesEXT(ImportHandle, memory_host, &properties) != vk::Result::eSuccess) {
+		Destroy(import);
 		Refuse(guest, bytes, "the driver gives no memory type for its host pages");
 		return false;
 	}
 	const vk::ExternalMemoryBufferCreateInfo external {.handleTypes = ImportHandle};
 	const vk::BufferCreateInfo               info {.pNext = &external, .size = bytes, .usage = ImportUsage};
 	if (device.createBuffer(&info, nullptr, &import.buffer) != vk::Result::eSuccess) {
-		import = {};
+		Destroy(import);
 		Refuse(guest, bytes, "the driver refused the buffer");
 		return false;
 	}
@@ -307,7 +333,7 @@ bool GuestHostView::ImportPiece(uint8_t* host, uint64_t guest, uint64_t bytes, I
 		                          : "the buffer does not fit the size of its host pages");
 		return false;
 	}
-	const vk::ImportMemoryHostPointerInfoEXT imported {.handleType = ImportHandle, .pHostPointer = host};
+	const vk::ImportMemoryHostPointerInfoEXT imported {.handleType = ImportHandle, .pHostPointer = memory_host};
 	const vk::MemoryAllocateFlagsInfo        flags {.pNext = &imported, .flags = vk::MemoryAllocateFlagBits::eDeviceAddress};
 	const vk::MemoryAllocateInfo allocate {.pNext = &flags, .allocationSize = bytes, .memoryTypeIndex = type};
 	const auto allocated = device.allocateMemory(&allocate, nullptr, &import.memory);
@@ -333,10 +359,12 @@ bool GuestHostView::ImportPiece(uint8_t* host, uint64_t guest, uint64_t bytes, I
 	import.address = device.getBufferAddress(&address);
 	import.guest   = guest;
 	import.host    = host;
+	import.backing = backing;
 	return true;
 }
 
-void GuestHostView::ImportRun(uint8_t* host, uint64_t guest, uint64_t bytes, std::vector<Imported>& made, ImportAudit* audit) {
+void GuestHostView::ImportRun(uint8_t* host, uint64_t guest, uint64_t bytes, std::vector<Imported>& made,
+                              Backing backing, ImportAudit* audit) {
 	if (audit == nullptr && HostImportAuditEnabled()) {
 		audit = &m_unchecked_import_audit;
 		audit->runs.fetch_add(1, std::memory_order_relaxed);
@@ -346,15 +374,68 @@ void GuestHostView::ImportRun(uint8_t* host, uint64_t guest, uint64_t bytes, std
 	while (bytes != 0) {
 		const auto piece = std::min(bytes, PieceBytes - (guest & (PieceBytes - 1)));
 		Imported   import;
-		if (ImportPiece(host, guest, piece, import, audit)) made.push_back(import);
+		if (ImportPiece(host, guest, piece, backing, import, audit)) made.push_back(import);
 		host += piece;
 		guest += piece;
 		bytes -= piece;
+		if (backing.owner != 0) backing.offset += piece;
 	}
 }
 
+#if defined(_WIN32) && !defined(ANYPS5_KYTY_DLL)
+bool GuestHostView::ImportWindowsDirect(uint8_t* host, uint64_t guest, uint64_t bytes,
+                                       std::vector<Imported>& made, std::vector<HoleRun>& holes) {
+	using namespace LibKernel::Memory;
+	if (!WindowsSparseDirectShadowEnabled()) return false;
+	const uint8_t* view = nullptr;
+	uint64_t guest_bytes = 0;
+	uint64_t view_bytes = 0;
+	if (!GuestViewRange(&view, &guest_bytes, &view_bytes)) return true;
+	const auto base = reinterpret_cast<uintptr_t>(view);
+	const auto start = reinterpret_cast<uintptr_t>(host);
+	const auto first = made.size();
+	WindowsSparseDirectShadow shadow {};
+	std::vector<std::pair<uint64_t, uint64_t>> runs;
+	uint64_t deferred = 0;
+	const bool direct = start < base + view_bytes && bytes > (start < base + guest_bytes ? base + guest_bytes - start : 0);
+	const bool known = direct && QueryWindowsSparseDirectShadow(host, bytes, JoinBytes, shadow, &runs);
+	if (known && WindowsSparseDirectImportsEnabled()) {
+		size_t next = 0;
+		for (uint64_t offset = 0; offset < bytes;) {
+			const auto address = guest + offset;
+			const auto size = std::min(bytes - offset, PieceBytes - (address & (PieceBytes - 1)));
+			while (next < runs.size() && runs[next].first + runs[next].second <= offset) ++next;
+			if (size == PieceBytes && (next == runs.size() || runs[next].first >= offset + size)) {
+				holes.push_back({.guest = address, .end = address + size, .deferred = true});
+				deferred += size;
+			} else {
+				ImportRun(host + offset, address, size, made, {shadow.owner, shadow.offset + offset});
+			}
+			offset += size;
+		}
+	} else if (!direct || shadow.owner != 0) {
+		ImportRun(host, guest, bytes, made, {shadow.owner, shadow.offset});
+	}
+	uint64_t imported = 0;
+	for (auto index = first; index < made.size(); ++index) imported += made[index].bytes;
+	if (known) {
+		::Log::WriteToConsoleAndLog(fmt::format(
+		    "[kyty-sparse-direct-shadow] guest=0x{:x} owner={} requested_bytes={} actual_import_bytes={} "
+		    "allocated_bytes={} candidate_bytes={} candidate_runs={} deferred_bytes={}\n",
+		    guest, shadow.owner, bytes, imported, shadow.allocated_bytes, shadow.candidate_bytes, shadow.candidate_runs, deferred));
+	} else {
+		::Log::WriteToConsoleAndLog(fmt::format(
+		    "[kyty-sparse-direct-shadow] guest=0x{:x} requested_bytes={} actual_import_bytes={} coverage=unknown\n", guest, bytes, imported));
+	}
+	return true;
+}
+#endif
+
 void GuestHostView::ImportPopulated(uint8_t* host, uint64_t guest, uint64_t bytes, std::vector<Imported>& made,
                                     std::vector<HoleRun>& holes) {
+#if defined(_WIN32) && !defined(ANYPS5_KYTY_DLL)
+	if (ImportWindowsDirect(host, guest, bytes, made, holes)) return;
+#endif
 	std::vector<std::pair<uint64_t, uint64_t>> runs;
 	const bool available = LibKernel::Memory::TryGetPopulatedRuns(host, bytes, JoinBytes, runs);
 	ImportAudit* audit   = nullptr;
@@ -372,13 +453,13 @@ void GuestHostView::ImportPopulated(uint8_t* host, uint64_t guest, uint64_t byte
 		ReportImportAudit();
 	}
 	if (!available) {
-		ImportRun(host, guest, bytes, made, audit);
+		ImportRun(host, guest, bytes, made, {}, audit);
 		return;
 	}
 	uint64_t done = 0;
 	for (const auto& [offset, run]: runs) {
 		if (done < offset) holes.push_back({.guest = guest + done, .end = guest + offset, .host = host + done});
-		ImportRun(host + offset, guest + offset, run, made, audit);
+		ImportRun(host + offset, guest + offset, run, made, {}, audit);
 		done = offset + run;
 	}
 	if (done < bytes) holes.push_back({.guest = guest + done, .end = guest + bytes, .host = host + done});
@@ -418,35 +499,10 @@ void GuestHostView::Import(uint64_t vaddr, uint64_t size) {
 	std::vector<Imported>                            made;
 	std::vector<HoleRun>                             holes;
 	std::vector<std::pair<const uint8_t*, uint64_t>> pieces;
-	const auto import = [&](uint8_t* host, uint64_t guest, uint64_t bytes) {
-#if defined(_WIN32) && !defined(ANYPS5_KYTY_DLL)
-		if (LibKernel::Memory::WindowsSparseDirectShadowEnabled()) {
-			const auto epoch = LibKernel::Memory::BackingEpoch();
-			LibKernel::Memory::WindowsSparseDirectShadow shadow {};
-			const bool known = LibKernel::Memory::QueryWindowsSparseDirectShadow(host, bytes, JoinBytes, shadow);
-			const auto first = made.size();
-			ImportPopulated(host, guest, bytes, made, holes);
-			uint64_t imported = 0;
-			for (auto index = first; index < made.size(); ++index) imported += made[index].bytes;
-			if (known && LibKernel::Memory::BackingEpoch() == epoch) {
-				::Log::WriteToConsoleAndLog(fmt::format(
-				    "[kyty-sparse-direct-shadow] guest=0x{:x} owner={} requested_bytes={} actual_import_bytes={} "
-				    "allocated_bytes={} candidate_bytes={} candidate_runs={}\n",
-				    guest, shadow.owner, bytes, imported, shadow.allocated_bytes, shadow.candidate_bytes, shadow.candidate_runs));
-			} else {
-				::Log::WriteToConsoleAndLog(fmt::format(
-				    "[kyty-sparse-direct-shadow] guest=0x{:x} requested_bytes={} actual_import_bytes={} coverage=unknown\n",
-				    guest, bytes, imported));
-			}
-			return;
-		}
-#endif
-		ImportPopulated(host, guest, bytes, made, holes);
-	};
 	if (LibKernel::Memory::TryGetBackingPieces(begin, end - begin, pieces)) {
 		auto guest = begin;
 		for (const auto& [host, bytes]: pieces) {
-			import(const_cast<uint8_t*>(host), guest, bytes);
+			ImportPopulated(const_cast<uint8_t*>(host), guest, bytes, made, holes);
 			guest += bytes;
 		}
 	} else {
@@ -459,12 +515,12 @@ void GuestHostView::Import(uint64_t vaddr, uint64_t size) {
 				run_bytes += PageSize;
 				continue;
 			}
-			if (run != nullptr) import(run, run_guest, run_bytes);
+			if (run != nullptr) ImportPopulated(run, run_guest, run_bytes, made, holes);
 			run       = host;
 			run_guest = page;
 			run_bytes = PageSize;
 		}
-		if (run != nullptr) import(run, run_guest, run_bytes);
+		if (run != nullptr) ImportPopulated(run, run_guest, run_bytes, made, holes);
 #ifdef _WIN32
 		std::vector<std::pair<uint64_t, uint64_t>> zero_runs;
 		if (LibKernel::Memory::TryGetZeroRuns(begin, end - begin, zero_runs)) {
@@ -517,7 +573,12 @@ void GuestHostView::Refresh(uint64_t vaddr, uint64_t size) {
 		}
 		auto at = m_holes.upper_bound(vaddr);
 		if (at != m_holes.begin() && std::prev(at)->second.end > vaddr) --at;
+		std::vector<std::pair<uint64_t, uint64_t>> deferred;
 		for (; at != m_holes.end() && at->first < end; ++at) {
+			if (at->second.deferred) {
+				deferred.emplace_back(at->first, at->second.end);
+				continue;
+			}
 			if (at->second.host == nullptr) continue;
 			if (fresh(at->first, at->second)) {
 				m_hole_checks.kept++;
@@ -528,6 +589,7 @@ void GuestHostView::Refresh(uint64_t vaddr, uint64_t size) {
 			}
 			stale.emplace_back(*at);
 		}
+		for (const auto& [from, to]: deferred) DropHolesLocked(from, to);
 		m_hole_checks.checked += stale.size();
 		if (counted && stale.empty()) {
 			m_quiet = {.begin   = vaddr,
@@ -590,14 +652,15 @@ void GuestHostView::Claim(uint64_t vaddr, uint64_t size) {
 	std::vector<Imported> made;
 	std::vector<HoleRun>  holes;
 	for (const auto& [guest, hole]: claimed) {
-		const auto begin = std::max(guest, first);
-		const auto end   = std::min(hole.end, last);
-		if (guest < begin) holes.push_back({.guest = guest, .end = begin, .host = hole.host});
+		const auto begin = std::max(guest, hole.deferred ? Common::AlignDown(vaddr, PieceBytes) : first);
+		const auto end   = std::min(hole.end, hole.deferred ? Common::AlignUp(vaddr + size, PieceBytes) : last);
+		if (guest < begin) holes.push_back({.guest = guest, .end = begin, .host = hole.host, .deferred = hole.deferred});
 		if (hole.host != nullptr) ImportRun(hole.host + (begin - guest), begin, end - begin, made);
 		if (end < hole.end) {
 			holes.push_back({.guest = end,
 			                 .end = hole.end,
-			                 .host = hole.host != nullptr ? hole.host + (end - guest) : nullptr});
+			                 .host = hole.host != nullptr ? hole.host + (end - guest) : nullptr,
+			                 .deferred = hole.deferred});
 		}
 	}
 	{
@@ -654,6 +717,14 @@ void GuestHostView::Publish() {
 	{
 		std::lock_guard lock(m_mutex);
 		for (auto& import: m_arrivals) {
+#if defined(_WIN32) && !defined(ANYPS5_KYTY_DLL)
+			if (import.backing.owner != 0 &&
+			    (LibKernel::Memory::FindBackingPointer(import.guest, import.bytes) != import.host ||
+			     !ValidateWindowsSparseDirectBacking_nid_no_patch(import.host, import.bytes, import.backing.offset, import.backing.owner))) {
+				late.push_back(import);
+				continue;
+			}
+#endif
 			bool held = false;
 			ForEachSource(import.guest, import.bytes, [&](uint64_t, uint64_t, vk::Buffer, uint64_t) { held = true; });
 			if (held) {
@@ -674,7 +745,7 @@ void GuestHostView::Publish() {
 		WriteEntries(import, true);
 		m_stats.bytes += import.bytes;
 	}
-	if (!taken.empty()) m_generation++;
+	if (!taken.empty()) m_generation.fetch_add(1, std::memory_order_release);
 }
 
 void GuestHostView::Retire(Imported& import, uint64_t tick) {
@@ -758,7 +829,7 @@ void GuestHostView::Forget(uint64_t vaddr, uint64_t size) {
 		WriteEntries(import, false);
 		m_stats.bytes -= import.bytes;
 	}
-	m_generation++;
+	m_generation.fetch_add(1, std::memory_order_release);
 	if (m_reached && m_store_tick != 0 && !m_scheduler.IsFree(m_store_tick)) {
 		(void)WaitTick(m_store_tick);
 		m_stats.waits++;
@@ -769,9 +840,13 @@ void GuestHostView::Forget(uint64_t vaddr, uint64_t size) {
 		auto* const host  = import.host;
 		const auto  guest = import.guest;
 		const auto  bytes = import.bytes;
+		auto backing = import.backing;
 		Retire(import, tick);
-		if (guest < begin) ImportRun(host, guest, begin - guest, kept);
-		if (guest + bytes > end) ImportRun(host + (end - guest), end, guest + bytes - end, kept);
+		if (guest < begin) ImportRun(host, guest, begin - guest, kept, backing);
+		if (guest + bytes > end) {
+			if (backing.owner != 0) backing.offset += end - guest;
+			ImportRun(host + (end - guest), end, guest + bytes - end, kept, backing);
+		}
 	}
 	{
 		std::lock_guard lock(m_mutex);

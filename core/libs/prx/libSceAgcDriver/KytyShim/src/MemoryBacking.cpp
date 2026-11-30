@@ -1088,16 +1088,28 @@ bool TryGetPopulatedRuns(const uint8_t* host, uint64_t size, uint64_t join, std:
 }
 
 #if defined(_WIN32) && !defined(ANYPS5_KYTY_DLL)
-bool WindowsSparseDirectShadowEnabled() noexcept {
-	static const bool enabled = [] {
+static std::string_view WindowsSparseDirectMode() noexcept {
+	static const std::string_view mode = [] {
 		const auto* value = std::getenv("ANYPS5_WINDOWS_SPARSE_DIRECT_SHADOW");
-		return value != nullptr && std::string_view(value) == "1";
+		if (value != nullptr && std::string_view(value) == "1") return std::string_view("1");
+		if (value != nullptr && std::string_view(value) == "observe") return std::string_view("observe");
+		return std::string_view {};
 	}();
-	return enabled;
+	return mode;
 }
 
-bool QueryWindowsSparseDirectShadow(const uint8_t* host, uint64_t size, uint64_t join, WindowsSparseDirectShadow& shadow) noexcept {
+bool WindowsSparseDirectShadowEnabled() noexcept {
+	return !WindowsSparseDirectMode().empty();
+}
+
+bool WindowsSparseDirectImportsEnabled() noexcept {
+	return WindowsSparseDirectMode() == "1";
+}
+
+bool QueryWindowsSparseDirectShadow(const uint8_t* host, uint64_t size, uint64_t join, WindowsSparseDirectShadow& shadow,
+                                    std::vector<std::pair<uint64_t, uint64_t>>* runs) {
 	shadow = {};
+	if (runs != nullptr) runs->clear();
 	if (!WindowsSparseDirectShadowEnabled() || size == 0 || (size & PageMask) != 0) return false;
 	const auto epoch = BackingEpoch();
 	void* file = nullptr;
@@ -1109,6 +1121,8 @@ bool QueryWindowsSparseDirectShadow(const uint8_t* host, uint64_t size, uint64_t
 		CloseHandle(file);
 		return false;
 	}
+	shadow.owner = owner;
+	shadow.offset = offset;
 	FILE_ALLOCATED_RANGE_BUFFER request {};
 	request.FileOffset.QuadPart = static_cast<LONGLONG>(offset);
 	request.Length.QuadPart = static_cast<LONGLONG>(size);
@@ -1119,7 +1133,8 @@ bool QueryWindowsSparseDirectShadow(const uint8_t* host, uint64_t size, uint64_t
 	CloseHandle(file);
 	if (!queried || returned > sizeof(extents) || returned % sizeof(extents[0]) != 0 || BackingEpoch() != epoch) return false;
 
-	WindowsSparseDirectShadow result {owner, 0, 0, 0};
+	WindowsSparseDirectShadow result {owner, offset, 0, 0, 0};
+	std::vector<std::pair<uint64_t, uint64_t>> planned;
 	uint64_t last_extent = 0;
 	uint64_t last_candidate = 0;
 	for (size_t index = 0; index < returned / sizeof(extents[0]); ++index) {
@@ -1139,12 +1154,15 @@ bool QueryWindowsSparseDirectShadow(const uint8_t* host, uint64_t size, uint64_t
 		if (result.candidate_runs == 0 || (begin > last_candidate && begin - last_candidate > join)) {
 			++result.candidate_runs;
 			result.candidate_bytes += end - begin;
+			if (runs != nullptr) planned.emplace_back(begin, end - begin);
 		} else if (end > last_candidate) {
 			result.candidate_bytes += end - last_candidate;
+			if (runs != nullptr) planned.back().second = end - planned.back().first;
 		}
 		last_candidate = end;
 	}
 	shadow = result;
+	if (runs != nullptr) *runs = std::move(planned);
 	return true;
 }
 #endif
