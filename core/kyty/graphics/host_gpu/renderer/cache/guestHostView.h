@@ -23,6 +23,8 @@ class Buffer;
 class CommandScheduler;
 class StreamBuffer;
 
+[[nodiscard]] bool HostImportAuditEnabled() noexcept;
+
 class GuestHostView {
 public:
 	static constexpr uint32_t PageBits        = 14;

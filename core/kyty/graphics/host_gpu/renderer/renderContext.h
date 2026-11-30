@@ -43,6 +43,26 @@ struct ShaderBufferResource;
 
 class GuestGpu;
 
+enum class BdaFullSyncReason : uint8_t {
+	DirectRequest,
+	NativeRayQuery,
+	ShaderReachUnproven,
+	RayQueryHeuristic,
+	RecordReachUnproven,
+	RayQueryReachUnproven,
+	MissingUserData,
+	UnmappedTable,
+	GpuWrittenTable,
+	UnregisteredBvh,
+	InvalidRecordTable,
+	RecordTableLimit,
+};
+
+struct BdaFullSyncCause {
+	BdaFullSyncReason reason = BdaFullSyncReason::DirectRequest;
+	uint64_t shader_hash    = 0;
+};
+
 class RenderContext {
 public:
 	static constexpr uint64_t SelfSizedHeaderBytes = 4 * BufferCache::CACHING_PAGESIZE;
@@ -119,8 +139,10 @@ public:
 	void               CacheDmaBases(const ShaderStageRuntime& runtime);
 	void               CacheIndexedBufferReads(const ShaderStageRuntime& runtime);
 	bool               CacheSelfSizedBuffers(const ShaderStageRuntime& runtime);
-	[[nodiscard]] bool SynchronizeDmaFootprint(std::span<const ShaderStageRuntime* const> stages);
-	void               PrepareBda(bool may_write, bool full_sync = true, BdaWriteTracking tracking = BdaWriteTracking::Unknown);
+	[[nodiscard]] bool SynchronizeDmaFootprint(std::span<const ShaderStageRuntime* const> stages,
+	                                           BdaFullSyncCause* cause = nullptr);
+	void PrepareBda(bool may_write, bool full_sync = true, BdaWriteTracking tracking = BdaWriteTracking::Unknown,
+	                BdaFullSyncCause cause = {});
 	void               PrepareHackMarks();
 	void PrepareShaderBda(std::span<const ShaderStageRuntime* const> stages, bool may_write);
 	void               RunGarbageCollector();
@@ -139,7 +161,8 @@ private:
 	[[nodiscard]] bool RayQueryMemoryReadable(uint64_t address, uint64_t size);
 	void CacheTlasMemory(const ShaderStageRuntime& runtime);
 	void CacheTlasMemory(const ShaderStageRuntime& runtime, const RayTracing::TlasSource& source, bool note_instances);
-	[[nodiscard]] bool SynchronizeDmaReach(std::span<const ShaderStageRuntime* const> stages, bool bind_spans = false);
+	[[nodiscard]] bool SynchronizeDmaReach(std::span<const ShaderStageRuntime* const> stages, bool bind_spans,
+	                                       BdaFullSyncCause* cause = nullptr);
 	[[nodiscard]] bool AddRecordReach(const ShaderStageRuntime& runtime);
 	[[nodiscard]] bool AddRayTracingReach(const ShaderStageRuntime& runtime);
 	[[nodiscard]] bool RayQueryTableVsharp(const ShaderStageRuntime& runtime, uint32_t table,
@@ -220,6 +243,7 @@ private:
 	uint64_t m_bda_generation        = 1;
 	uint64_t m_bda_synced_generation = 0;
 	uint64_t m_bda_unbounded_ops = 0;
+	bool m_first_bda_expansion_reported = false;
 	struct TracedProgram {
 		uint64_t unbounded_ops = 0;
 		uint8_t  recent        = 0;

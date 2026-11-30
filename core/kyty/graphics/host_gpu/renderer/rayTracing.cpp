@@ -19,12 +19,13 @@ RayTracing::~RayTracing() {
 }
 
 
-vk::DeviceAddress RayTracing::Prepare(uint64_t tlas, uint64_t frame) {
+vk::DeviceAddress RayTracing::Prepare(uint64_t tlas, uint64_t frame, uint64_t shader_hash) {
 	m_context.NoteOperation(0, true);
-	m_context.PrepareBda(false);
 	if (!m_enabled) {
 		return 0;
 	}
+	m_context.PrepareBda(false, true, BdaWriteTracking::Unknown,
+	                     {.reason = BdaFullSyncReason::NativeRayQuery, .shader_hash = shader_hash});
 
 	TlasSource source;
 	source.layout[3] = PsrHeaderLayout;

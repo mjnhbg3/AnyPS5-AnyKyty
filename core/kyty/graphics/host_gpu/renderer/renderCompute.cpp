@@ -393,7 +393,7 @@ static void PrepareRayQuery(RenderContext& context, const ShaderStageRuntime& st
 	const auto& flat       = stage.resources->flattened_srt;
 	const auto [low, high] = program.info.ray_query_tlas;
 	const auto address =
-	    context.GetRayTracing()->Prepare(flat[low] | uint64_t {flat[high]} << 32u, context.GetGpu().GetFrameNum());
+	    context.GetRayTracing()->Prepare(flat[low] | uint64_t {flat[high]} << 32u, context.GetGpu().GetFrameNum(), program.shader_hash);
 	bindings.shader_data[dword]     = static_cast<uint32_t>(address);
 	bindings.shader_data[dword + 1] = static_cast<uint32_t>(address >> 32u);
 }

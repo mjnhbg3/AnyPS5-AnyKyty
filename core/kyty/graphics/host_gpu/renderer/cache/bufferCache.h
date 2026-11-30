@@ -140,8 +140,8 @@ public:
 	static void            LogWriteBlockSummary();
 	static void            NoteStagedCommandProcessorRead();
 	void CacheFaultedMemory(uint64_t vaddr, uint64_t size);
-	void RequestDeviceRange(uint64_t vaddr, uint64_t size);
-	void RequestUnimportedRanges(const RangeSet& mapped, uint64_t mapping_epoch);
+	void RequestDeviceRange(uint64_t vaddr, uint64_t size, uint64_t* newly_requested = nullptr);
+	uint64_t RequestUnimportedRanges(const RangeSet& mapped, uint64_t mapping_epoch, bool measure_expansion);
 	void RequestUnimportedRange(uint64_t vaddr, uint64_t size);
 	[[nodiscard]] uint64_t ImportGeneration();
 	void ImportGuestMemory(uint64_t vaddr, uint64_t size);
@@ -335,7 +335,7 @@ private:
 	                                                                   bool       is_texel_buffer,
 	                                                                   ObtainFrom from = ObtainFrom::Any,
 	                                                                   HeapWriteSource writer = HeapWriteSource::Immediate);
-	void                   RequestRange(uint64_t vaddr, uint64_t size);
+	void                   RequestRange(uint64_t vaddr, uint64_t size, uint64_t* newly_requested = nullptr);
 	void                   SetResident(uint64_t begin, uint64_t end, bool resident);
 	void                   NoteBlockRegions(uint64_t begin, uint64_t end, bool insert);
 	[[nodiscard]] bool     Holds(uint64_t vaddr, uint64_t size) const noexcept { return m_guest_mirror->Owned(vaddr, size); }

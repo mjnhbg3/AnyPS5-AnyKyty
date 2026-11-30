@@ -29,14 +29,6 @@ constexpr auto ImportUsage  = vk::BufferUsageFlagBits::eShaderDeviceAddress | vk
                              vk::BufferUsageFlagBits::eTransferSrc;
 constexpr auto TableUsage   = AllFlags | vk::BufferUsageFlagBits::eShaderDeviceAddress;
 
-bool HostImportAuditEnabled() {
-	static const bool enabled = [] {
-		const char* value = std::getenv("KYTY_HOST_IMPORT_AUDIT");
-		return value != nullptr && std::string_view(value) == "1";
-	}();
-	return enabled;
-}
-
 uint32_t PickType(const vk::PhysicalDeviceMemoryProperties& memory, uint32_t bits) {
 	constexpr auto wanted = vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent;
 	for (uint32_t type = 0; type < memory.memoryTypeCount; type++) {
@@ -45,6 +37,14 @@ uint32_t PickType(const vk::PhysicalDeviceMemoryProperties& memory, uint32_t bit
 	return UINT32_MAX;
 }
 
+}
+
+bool HostImportAuditEnabled() noexcept {
+	static const bool enabled = [] {
+		const char* value = std::getenv("KYTY_HOST_IMPORT_AUDIT");
+		return value != nullptr && std::string_view(value) == "1";
+	}();
+	return enabled;
 }
 
 GuestHostView::GuestHostView(GraphicContext& graphics, CommandScheduler& scheduler, StreamBuffer& staging, uint64_t base,

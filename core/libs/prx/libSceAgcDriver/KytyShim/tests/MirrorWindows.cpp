@@ -10,6 +10,7 @@
 #include "graphics/host_gpu/renderer/cache/guestHostView.h"
 #include "graphics/host_gpu/renderer/cache/guestMirror.h"
 #include "graphics/host_gpu/renderer/hostCopyQueue.h"
+#include "graphics/host_gpu/renderer/rayTracing.h"
 #include "graphics/host_gpu/vulkanCommon.h"
 #include "graphics/shader/recompiler/ShaderRecompiler.h"
 #include "graphics/shader/recompiler/ir/passes/ResourceMaterialization.h"
@@ -1120,6 +1121,39 @@ const char* CheckCut(GraphicContext& graphics, uint64_t address) {
 	return failure;
 }
 
+const char* CheckDisabledRayTracingPreparation(GraphicContext& graphics, uint64_t address) {
+	const auto ray_query = std::exchange(graphics.ray_query_enabled, false);
+	const auto native_ray = std::exchange(graphics.native_ray_tracing_enabled, false);
+	RenderContext renderer(graphics);
+	graphics.ray_query_enabled = ray_query;
+	graphics.native_ray_tracing_enabled = native_ray;
+	CommandProcessor producer(renderer, 0);
+	producer.Reset();
+	auto& scheduler = renderer.GetCommandScheduler();
+	scheduler.Begin(producer.GetCtx(), producer.GetUcfg(), producer.GetShCtx());
+	auto& cache = renderer.GetBufferCache();
+	auto& mirror = *cache.GetGuestMirror();
+	constexpr auto Bytes = GuestHostView::PageSize;
+	if (!renderer.MapMemory(address, Bytes)) return "could not admit the disabled ray tracing fixture";
+	cache.ForgetGuestMemory(address, Bytes);
+	const auto check = [&]() -> const char* {
+		const auto before = mirror.BoundBytes();
+		if (mirror.Requested(address, Bytes)) return "the disabled ray tracing fixture began with requested mirror memory";
+		if (renderer.GetRayTracing()->Prepare(address, 0) != 0) return "disabled ray tracing returned a device address";
+		if (mirror.Requested(address, Bytes) || mirror.BoundBytes() != before) return "disabled ray tracing requested mirror memory";
+		renderer.PrepareBda(false, true);
+		if (!mirror.Requested(address, Bytes)) return "the explicit full BDA preparation did not request mirror memory";
+		Finish(scheduler);
+		if (!Bound(mirror, address, Bytes) || mirror.BoundBytes() <= before) return "the explicit full BDA preparation did not bind mirror memory";
+		return nullptr;
+	};
+	const auto* failure = check();
+	renderer.UnmapMemory(address, Bytes);
+	Finish(scheduler);
+	if (failure == nullptr) std::printf("%s: disabled ray tracing left the mirror untouched\n", Name);
+	return failure;
+}
+
 const char* CheckRemap(GraphicContext& graphics, uint64_t address) {
 	constexpr uint64_t Page  = GuestHostView::PageSize;
 	constexpr uint64_t Bytes = 4 * Page;
@@ -1494,7 +1528,7 @@ bool CountWindowsSparseResidentPages(const uint8_t* address, uint64_t bytes, uin
 }
 
 const char* RunWindowsSparseDirectBenchmarkOnThread(GraphicContext& graphics, RenderContext& renderer, std::string_view mode,
-						   bool post_unknown, bool queued) {
+						   std::string_view benchmark, bool queued) {
 	const bool segmented = mode != "observe";
 	using namespace Libs::LibKernel::Memory;
 	constexpr uint64_t Bytes = 256 * WindowsSparseMiB;
@@ -1541,7 +1575,35 @@ const char* RunWindowsSparseDirectBenchmarkOnThread(GraphicContext& graphics, Re
 			if (!ReadWindowsSparseWord(reader, scheduler, view->Lookup(Address + offset(i)), expected)) return "GPU readback differs in the Windows benchmark span";
 		}
 		if (!ReadWindowsSparseMemorySample("readback", *view, *mirror)) return "could not measure Windows memory after readback";
-		if (!post_unknown) return nullptr;
+		if (benchmark == "1") return nullptr;
+		const bool shader_reach = benchmark == "post-unknown-shader";
+		const auto prepare = [&](bool bounded) {
+			if (!shader_reach) {
+				renderer.PrepareBda(false, true);
+				return;
+			}
+			ShaderModule module;
+			module.info.shader_hash = UINT64_C(0x0123456789abcdef);
+			module.info.stage = ShaderType::Pixel;
+			module.info.info.uses_dma = true;
+			module.info.info.dma_bounded = bounded;
+			ShaderRecompiler::IR::ResourceSnapshot resources;
+			if (bounded) {
+				constexpr auto BoundedAddress = Address + GuestHostView::PageSize;
+				resources.user_data = {static_cast<uint32_t>(BoundedAddress), static_cast<uint32_t>(BoundedAddress >> 32u)};
+				module.info.info.dma_windows.push_back({.base_register = 0, .first = 0, .last = sizeof(uint64_t)});
+			}
+			const ShaderStageRuntime stage {&module, &resources};
+			const ShaderStageRuntime* stages[] {&stage};
+			renderer.PrepareShaderBda(stages, false);
+		};
+		if (shader_reach) {
+			prepare(true);
+			if (view->Totals().pending != Bytes - expected_bytes || mirror->Requested(Address + Piece, sizeof(uint64_t))) {
+				return "the bounded shader requested unknown Windows mirror coverage";
+			}
+			std::printf("windows_sparse_bda_probe bounded=1\n");
+		}
 		const auto staging = cache.GetUtilityBuffer(MemoryUsage::Upload).Mapped();
 		SYSTEM_INFO info {};
 		GetSystemInfo(&info);
@@ -1567,7 +1629,7 @@ const char* RunWindowsSparseDirectBenchmarkOnThread(GraphicContext& graphics, Re
 		}
 		auto* copies = scheduler.HostCopies();
 		const auto jobs_before = queued ? copies->Published() : 0;
-		renderer.PrepareBda(false, true);
+		prepare(false);
 		if (!ReadWindowsSparseMemorySample("cpu_prepared", *view, *mirror)) return "could not measure CPU-prepared Windows memory";
 		if (!queued) {
 			mirror->Flush();
@@ -1607,6 +1669,13 @@ const char* RunWindowsSparseDirectBenchmarkOnThread(GraphicContext& graphics, Re
 			return nullptr;
 		};
 		if (const auto* failure = verify_fallback()) return failure;
+		if (shader_reach) {
+			const auto before = mirror->BoundBytes();
+			prepare(false);
+			Finish(scheduler);
+			if (mirror->BoundBytes() != before) return "repeated unbounded shader reach changed Windows mirror coverage";
+			std::printf("windows_sparse_bda_probe repeated=1\n");
+		}
 		if (!ReadWindowsSparseMemorySample("unknown_readback", *view, *mirror)) return "could not measure Windows memory after fallback readback";
 		std::this_thread::sleep_for(std::chrono::milliseconds(250));
 		if (!ReadWindowsSparseMemorySample("unknown_settled", *view, *mirror) || !residency("unknown_settled")) {
@@ -1641,9 +1710,9 @@ const char* RunWindowsSparseDirectBenchmarkOnThread(GraphicContext& graphics, Re
 	return failure;
 }
 
-const char* RunWindowsSparseDirectBenchmark(GraphicContext& graphics, std::string_view mode, bool post_unknown, bool queued) {
+const char* RunWindowsSparseDirectBenchmark(GraphicContext& graphics, std::string_view mode, std::string_view benchmark, bool queued) {
 	RenderContext renderer(graphics);
-	if (!queued) return RunWindowsSparseDirectBenchmarkOnThread(graphics, renderer, mode, post_unknown, false);
+	if (!queued) return RunWindowsSparseDirectBenchmarkOnThread(graphics, renderer, mode, benchmark, false);
 	if (mode != "transient") return "the Windows queued benchmark requires transient sparse direct mode";
 	renderer.InitializeGpu(nullptr);
 	const char* failure = nullptr;
@@ -1653,7 +1722,7 @@ const char* RunWindowsSparseDirectBenchmark(GraphicContext& graphics, std::strin
 			failure = "the Windows queued benchmark requires a GPU worker and coherent deferred host copies";
 			return;
 		}
-		failure = RunWindowsSparseDirectBenchmarkOnThread(graphics, renderer, mode, true, true);
+		failure = RunWindowsSparseDirectBenchmarkOnThread(graphics, renderer, mode, benchmark, true);
 	});
 	renderer.ShutdownGpu();
 	return failure;
@@ -1842,8 +1911,8 @@ extern "C" int RunKytyMirrorWindowsTest() {
 	const bool segmented = mode == "1" || mode == "transient";
 	const auto* benchmark_value = std::getenv("ANYPS5_TEST_WINDOWS_SPARSE_DIRECT_BENCHMARK");
 	const std::string_view benchmark = benchmark_value == nullptr ? "" : benchmark_value;
-	if (benchmark == "1" || benchmark == "post-unknown" || benchmark == "post-unknown-pipeline") {
-		const auto* failure = segmented || mode == "observe" ? RunWindowsSparseDirectBenchmark(graphics, mode, benchmark != "1", benchmark == "post-unknown-pipeline") :
+	if (benchmark == "1" || benchmark == "post-unknown" || benchmark == "post-unknown-pipeline" || benchmark == "post-unknown-shader") {
+		const auto* failure = segmented || mode == "observe" ? RunWindowsSparseDirectBenchmark(graphics, mode, benchmark, benchmark == "post-unknown-pipeline") :
 		                      "the Windows benchmark requires observe, 1, or transient sparse direct mode";
 		if (failure != nullptr) {
 			std::fprintf(stderr, "%s: FAILED: %s\n", Name, failure);
@@ -1864,6 +1933,7 @@ extern "C" int RunKytyMirrorWindowsTest() {
 	if (failure == nullptr && g_skipped.empty()) failure = CheckCapacity(graphics, address);
 	if (failure == nullptr && g_skipped.empty()) failure = CheckPressure(graphics, address);
 	if (failure == nullptr && g_skipped.empty()) failure = CheckDispatch(graphics, address);
+	if (failure == nullptr && g_skipped.empty()) failure = CheckDisabledRayTracingPreparation(graphics, address);
 	if (failure == nullptr && g_skipped.empty()) failure = CheckRemap(graphics, address);
 	if (failure == nullptr && g_skipped.empty()) failure = CheckCut(graphics, address);
 	if (failure == nullptr && g_skipped.empty()) failure = CheckTableReach(graphics, address, false);

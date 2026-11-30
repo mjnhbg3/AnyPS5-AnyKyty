@@ -6,6 +6,7 @@
 #include "common/hackNotice.h"
 #include "graphics/guest_gpu/graphicsRun.h"
 #include "graphics/guest_gpu/scout.h"
+#include "graphics/host_gpu/renderer/cache/guestHostView.h"
 #include "graphics/host_gpu/renderer/cache/guestMirror.h"
 #include "graphics/host_gpu/renderer/pipeline/descriptors.h"
 #include "graphics/presentation/videoOut.h"
@@ -33,6 +34,24 @@ namespace Libs::Graphics {
 namespace {
 
 constexpr uint64_t VsharpBaseReach = uint64_t {32} << 20u;
+
+std::pair<const char*, const char*> DescribeBdaFullSync(BdaFullSyncReason reason) {
+	switch (reason) {
+		case BdaFullSyncReason::DirectRequest: return {"direct", "direct-request"};
+		case BdaFullSyncReason::NativeRayQuery: return {"ray-query", "native-ray-query"};
+		case BdaFullSyncReason::ShaderReachUnproven: return {"shader", "shader-reach-unproven"};
+		case BdaFullSyncReason::RayQueryHeuristic: return {"shader", "ray-query-heuristic"};
+		case BdaFullSyncReason::RecordReachUnproven: return {"shader", "record-reach-unproven"};
+		case BdaFullSyncReason::RayQueryReachUnproven: return {"shader", "ray-query-reach-unproven"};
+		case BdaFullSyncReason::MissingUserData: return {"shader", "missing-user-data"};
+		case BdaFullSyncReason::UnmappedTable: return {"shader", "unmapped-table"};
+		case BdaFullSyncReason::GpuWrittenTable: return {"shader", "gpu-written-table"};
+		case BdaFullSyncReason::UnregisteredBvh: return {"shader", "unregistered-bvh"};
+		case BdaFullSyncReason::InvalidRecordTable: return {"shader", "invalid-record-table"};
+		case BdaFullSyncReason::RecordTableLimit: return {"shader", "record-table-limit"};
+	}
+	return {"unknown", "unknown"};
+}
 
 }
 
@@ -765,7 +784,7 @@ void RenderContext::CacheTlasMemory(const ShaderStageRuntime& runtime, const Ray
 	}
 }
 
-bool RenderContext::SynchronizeDmaFootprint(std::span<const ShaderStageRuntime* const> stages) {
+bool RenderContext::SynchronizeDmaFootprint(std::span<const ShaderStageRuntime* const> stages, BdaFullSyncCause* cause) {
 	if (stages.size() == 1 && stages.front()->module->info.stage == ShaderType::Compute) {
 		const auto& info = stages.front()->module->info.info;
 		if (info.dma_bounded && !info.dma_windows.empty() && info.dma_tables.empty() &&
@@ -785,17 +804,18 @@ bool RenderContext::SynchronizeDmaFootprint(std::span<const ShaderStageRuntime* 
 		                                     (traced.unbounded_ops != m_bda_unbounded_ops ? 1u : 0u));
 		traced.unbounded_ops = m_bda_unbounded_ops;
 		if (std::popcount(traced.recent) >= JoinedRuns) {
+			if (cause != nullptr) *cause = {BdaFullSyncReason::RayQueryHeuristic, program.shader_hash};
 			return false;
 		}
 	}
-	if (!SynchronizeDmaReach(stages)) {
+	if (!SynchronizeDmaReach(stages, false, cause)) {
 		m_bda_unbounded_ops++;
 		return false;
 	}
 	return true;
 }
 
-bool RenderContext::SynchronizeDmaReach(std::span<const ShaderStageRuntime* const> stages, bool bind_spans) {
+bool RenderContext::SynchronizeDmaReach(std::span<const ShaderStageRuntime* const> stages, bool bind_spans, BdaFullSyncCause* cause) {
 	constexpr uint64_t MaxBufferBytes = uint64_t {256} * 1024 * 1024;
 	constexpr uint64_t WaveRecords = 64;
 	m_dma_spans.clear();
@@ -813,15 +833,19 @@ bool RenderContext::SynchronizeDmaReach(std::span<const ShaderStageRuntime* cons
 		if (!program.info.uses_dma) {
 			continue;
 		}
+		const auto failed = [&](BdaFullSyncReason reason) {
+			if (cause != nullptr) *cause = {reason, program.shader_hash};
+			return false;
+		};
 		if (!program.info.dma_bounded && program.info.ray_query_reach.empty()) {
 			if (!AddRecordReach(*stage)) {
-				return false;
+				return failed(BdaFullSyncReason::RecordReachUnproven);
 			}
 			continue;
 		}
 		if (!program.info.dma_bounded) {
 			if (!AddRayTracingReach(*stage)) {
-				return false;
+				return failed(BdaFullSyncReason::RayQueryReachUnproven);
 			}
 		}
 		const auto& user_data = stage->resources->user_data;
@@ -836,7 +860,7 @@ bool RenderContext::SynchronizeDmaReach(std::span<const ShaderStageRuntime* cons
 		for (const auto& window: program.info.dma_windows) {
 			uint64_t base = 0;
 			if (!base_of(window.base_register, base)) {
-				return false;
+				return failed(BdaFullSyncReason::MissingUserData);
 			}
 			const auto before = static_cast<uint64_t>(-window.first) + (bind_spans ? 8u : 4u);
 			if (bind_spans && (base < before || base > UINT64_MAX - window.last)) return false;
@@ -846,7 +870,7 @@ bool RenderContext::SynchronizeDmaReach(std::span<const ShaderStageRuntime* cons
 		for (const auto& table: program.info.dma_tables) {
 			uint64_t base = 0;
 			if (!base_of(table.base_register, base)) {
-				return false;
+				return failed(BdaFullSyncReason::MissingUserData);
 			}
 			const auto entries = (base & ~uint64_t {3}) + static_cast<uint64_t>(table.immediate);
 			Common::HackNotice::Report("DMA upload assumes V# indices stay within 64 records",
@@ -854,9 +878,11 @@ bool RenderContext::SynchronizeDmaReach(std::span<const ShaderStageRuntime* cons
 			                           program.shader_hash, table.base_register);
 			for (uint32_t offset = table.offset_bits;; offset = (offset - 1u) & table.offset_bits) {
 				const auto address = entries + offset;
-				if (!m_mapped_ranges.Contains(address, 12) ||
-				    m_buffer_cache.IsRegionGpuModified(address, 12)) {
-					return false;
+				if (!m_mapped_ranges.Contains(address, 12)) {
+					return failed(BdaFullSyncReason::UnmappedTable);
+				}
+				if (m_buffer_cache.IsRegionGpuModified(address, 12)) {
+					return failed(BdaFullSyncReason::GpuWrittenTable);
 				}
 				ShaderBufferResource descriptor;
 				std::memcpy(descriptor.fields, reinterpret_cast<const void*>(address), 12);
@@ -880,7 +906,7 @@ bool RenderContext::SynchronizeDmaReach(std::span<const ShaderStageRuntime* cons
 			uint64_t low  = 0;
 			uint64_t high = 0;
 			if (!base_of(buffer.base_low_register, low) || !base_of(buffer.base_high_register, high)) {
-				return false;
+				return failed(BdaFullSyncReason::MissingUserData);
 			}
 			const auto base = (low & 0xffffffffu) | ((high & 0xffffu) << 32u);
 			if (base == 0) {
@@ -888,14 +914,14 @@ bool RenderContext::SynchronizeDmaReach(std::span<const ShaderStageRuntime* cons
 			}
 			auto memory = m_guest_bvh_memory.upper_bound(base);
 			if (memory == m_guest_bvh_memory.begin() || base - (--memory)->first >= memory->second) {
-				return false;
+				return failed(BdaFullSyncReason::UnregisteredBvh);
 			}
 			add(base, memory->first + memory->second - base);
 		}
 		for (const auto& table: program.info.dma_record_tables) {
 			const auto& buffers = stage->resources->buffers;
 			if (table.buffer >= buffers.size()) {
-				return false;
+				return failed(BdaFullSyncReason::InvalidRecordTable);
 			}
 			const auto records = DecodeNativeDescriptor<ShaderBufferResource>(buffers[table.buffer]);
 			const auto first   = records.Base48();
@@ -905,13 +931,18 @@ bool RenderContext::SynchronizeDmaReach(std::span<const ShaderStageRuntime* cons
 			}
 			if (table.stride == sizeof(records.fields) && table.offset == 0) {
 				if (!AddBufferTable(records)) {
-					return false;
+					return failed(BdaFullSyncReason::InvalidRecordTable);
 				}
 				continue;
 			}
-			if (bytes > MaxBufferBytes || !m_mapped_ranges.Contains(first, bytes) ||
-			    m_buffer_cache.IsRegionGpuModified(first, bytes)) {
-				return false;
+			if (bytes > MaxBufferBytes) {
+				return failed(BdaFullSyncReason::RecordTableLimit);
+			}
+			if (!m_mapped_ranges.Contains(first, bytes)) {
+				return failed(BdaFullSyncReason::UnmappedTable);
+			}
+			if (m_buffer_cache.IsRegionGpuModified(first, bytes)) {
+				return failed(BdaFullSyncReason::GpuWrittenTable);
 			}
 			for (uint64_t offset = table.offset; offset + 12u <= bytes; offset += table.stride) {
 				ShaderBufferResource descriptor {};
@@ -920,7 +951,7 @@ bool RenderContext::SynchronizeDmaReach(std::span<const ShaderStageRuntime* cons
 					continue;
 				}
 				if (descriptor.GetSize() > MaxBufferBytes) {
-					return false;
+					return failed(BdaFullSyncReason::RecordTableLimit);
 				}
 				add(descriptor.Base48(), descriptor.GetSize());
 			}
@@ -1348,7 +1379,8 @@ bool RenderContext::AddRayTracingReach(const ShaderStageRuntime& runtime) {
 }
 
 void RenderContext::PrepareShaderBda(std::span<const ShaderStageRuntime* const> stages, bool may_write) {
-	const bool synchronized = SynchronizeDmaFootprint(stages);
+	BdaFullSyncCause cause {BdaFullSyncReason::ShaderReachUnproven};
+	const bool synchronized = SynchronizeDmaFootprint(stages, &cause);
 	const auto track_writes = [&](const ShaderStageRuntime* stage) {
 		const auto& program = stage->module->info;
 		if (std::ranges::any_of(program.info.buffers, [](const auto& buffer) { return buffer.indirect_write_table; })) {
@@ -1379,10 +1411,10 @@ void RenderContext::PrepareShaderBda(std::span<const ShaderStageRuntime* const> 
 		return true;
 	};
 	const bool bounded = !may_write || std::ranges::all_of(stages, track_writes);
-	PrepareBda(may_write, !synchronized, bounded ? BdaWriteTracking::ExplicitRanges : BdaWriteTracking::PageBitmap);
+	PrepareBda(may_write, !synchronized, bounded ? BdaWriteTracking::ExplicitRanges : BdaWriteTracking::PageBitmap, cause);
 }
 
-void RenderContext::PrepareBda(bool may_write, bool full_sync, BdaWriteTracking tracking) {
+void RenderContext::PrepareBda(bool may_write, bool full_sync, BdaWriteTracking tracking, BdaFullSyncCause cause) {
 	[[maybe_unused]] static const bool logged = [] {
 		Log::WriteToConsoleAndLog("GPU: using buffer device address (BDA) shader memory access.\n");
 		return true;
@@ -1394,7 +1426,20 @@ void RenderContext::PrepareBda(bool may_write, bool full_sync, BdaWriteTracking 
 	}
 	std::shared_lock lock(m_mapped_ranges_mutex);
 	if (full_sync) {
-		m_buffer_cache.RequestUnimportedRanges(m_mapped_ranges, m_mapped_ranges_version);
+		const bool audit = !m_first_bda_expansion_reported && HostImportAuditEnabled();
+		const auto bound_before = audit ? m_buffer_cache.GetGuestMirror()->BoundBytes() : 0;
+		const auto newly_requested = m_buffer_cache.RequestUnimportedRanges(m_mapped_ranges, m_mapped_ranges_version, audit);
+		if (newly_requested != 0) {
+			m_first_bda_expansion_reported = true;
+			const auto [caller, reason] = DescribeBdaFullSync(cause.reason);
+			const auto unix_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+			    std::chrono::system_clock::now().time_since_epoch()).count();
+			Log::WriteToConsoleAndLog(fmt::format(
+			    "[kyty-bda-full-sync] unix_ms={} frame={} tick={} mapping_epoch={} caller={} reason={} shader_hash={:016x} "
+			    "newly_requested_bytes={} mirror_bound_bytes_before={}\n",
+			    unix_ms, FrameNumber(), m_command_scheduler.CurrentTick(), m_mapped_ranges_version, caller, reason,
+			    cause.shader_hash, newly_requested, bound_before));
+		}
 	}
 	const std::array<uint64_t, 3> epochs {RegionManager::CpuDirtyEpoch(),
 	                                      m_buffer_cache.RegisterEpoch(), m_mapped_ranges_version};

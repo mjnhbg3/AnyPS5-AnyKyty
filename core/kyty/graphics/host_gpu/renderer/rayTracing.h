@@ -73,7 +73,7 @@ public:
 	~RayTracing();
 	KYTY_CLASS_NO_COPY(RayTracing);
 
-	[[nodiscard]] vk::DeviceAddress Prepare(uint64_t tlas, uint64_t frame);
+	[[nodiscard]] vk::DeviceAddress Prepare(uint64_t tlas, uint64_t frame, uint64_t shader_hash = 0);
 
 	void RunGarbageCollector();
 

@@ -1699,19 +1699,21 @@ void BufferCache::RequestUnimportedRange(uint64_t vaddr, uint64_t size) {
 	m_host_view->ForEachGap(begin, end - begin, [this](uint64_t from, uint64_t to) { RequestDeviceRange(from, to - from); });
 }
 
-void BufferCache::RequestUnimportedRanges(const RangeSet& mapped, uint64_t mapping_epoch) {
+uint64_t BufferCache::RequestUnimportedRanges(const RangeSet& mapped, uint64_t mapping_epoch, bool measure_expansion) {
 	m_host_view->Refresh(m_guest_mirror->Base(), m_guest_mirror->GuestSpan());
 	const std::array layout {mapping_epoch, RegistrationEpoch(), m_host_view->Generation()};
-	if (layout == m_unimported_layout) return;
-	uint64_t bytes = 0;
+	if (layout == m_unimported_layout) return 0;
+	uint64_t bytes           = 0;
+	uint64_t newly_requested = 0;
 	mapped.ForEachInRange(m_guest_mirror->Base(), m_guest_mirror->GuestSpan(), [&](uint64_t begin, uint64_t end) {
 		m_host_view->ForEachUnheldGap(begin, end - begin, [&](uint64_t from, uint64_t to) {
-			RequestDeviceRange(from, to - from);
+			RequestDeviceRange(from, to - from, measure_expansion ? &newly_requested : nullptr);
 			bytes += to - from;
 		});
 	});
 	m_unimported_bytes  = bytes;
 	m_unimported_layout = layout;
+	return newly_requested;
 }
 
 bool BufferCache::IsResident(uint64_t vaddr) const noexcept {
@@ -1808,9 +1810,9 @@ void BufferCache::ForgetGuestMemory(uint64_t vaddr, uint64_t size) {
 	m_host_view->Forget(vaddr, size);
 }
 
-void BufferCache::RequestDeviceRange(uint64_t vaddr, uint64_t size) {
+void BufferCache::RequestDeviceRange(uint64_t vaddr, uint64_t size, uint64_t* newly_requested) {
 	if (vaddr == 0 || size == 0 || !GuestRange {vaddr, size}.Valid()) return;
-	RequestRange(vaddr, size);
+	RequestRange(vaddr, size, newly_requested);
 	m_guest_mirror->NoteDevice(vaddr, size);
 }
 
@@ -1818,7 +1820,7 @@ uint64_t BufferCache::Frame() const noexcept {
 	return m_resources != nullptr ? m_resources->FlipNumber() : m_gc_tick;
 }
 
-void BufferCache::RequestRange(uint64_t vaddr, uint64_t size) {
+void BufferCache::RequestRange(uint64_t vaddr, uint64_t size, uint64_t* newly_requested) {
 	static_assert(GuestMirror::PageBits == CACHING_PAGEBITS);
 	if (!m_guest_mirror->MapWindows(vaddr, size)) {
 		EXIT("the GPU requested an unadmitted mirror range 0x%" PRIx64 "+0x%" PRIx64 "\n", vaddr, size);
@@ -1840,6 +1842,9 @@ void BufferCache::RequestRange(uint64_t vaddr, uint64_t size) {
 			last += leap;
 		}
 		m_growth_ends[m_growth_next++ % m_growth_ends.size()] = last;
+	}
+	if (newly_requested != nullptr) {
+		for (const auto& [begin, end]: m_fresh) *newly_requested += end - begin;
 	}
 	for (const auto& [begin, end]: m_fresh) {
 		NoteBlockRegions(begin, end, true);
